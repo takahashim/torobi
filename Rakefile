@@ -25,6 +25,29 @@ rescue MlxPrebuilt::Refused => e
   abort "torobi: #{e.message}"
 end
 
+# MLX looks for its metallib beside the binary that loaded it. engine/build.rs
+# links it into deps/, where cargo used to put test binaries; cargo 1.100 puts
+# them in a hashed directory the build script cannot name. So the binaries are
+# built first, asked where they are, and linked beside there.
+def link_metallib_beside_test_binaries
+  return unless MlxPrebuilt.metal?
+
+  require "json"
+  require "fileutils"
+  source = MlxPrebuilt.metallib(ENV.fetch("TOROBI_MLX_PREFIX"))
+  out = `cargo test -p torobi-engine --no-run --message-format=json 2>/dev/null`
+  abort "torobi: cargo could not build the engine's tests" unless $?.success?
+  out.each_line do |line|
+    next unless line.start_with?("{")
+
+    message = JSON.parse(line)
+    executable = message["executable"]
+    next unless executable && message.dig("profile", "test")
+
+    FileUtils.ln_sf(source, File.join(File.dirname(executable), "mlx.metallib"))
+  end
+end
+
 RbSys::ExtensionTask.new("torobi", GEMSPEC) do |ext|
   ext.lib_dir = "lib/torobi"
   ext.ext_dir = "ext/torobi"
@@ -127,6 +150,7 @@ end
 desc "run the engine's Rust tests"
 task :rust_test do
   with_mlx
+  link_metallib_beside_test_binaries
   sh "cargo test -p torobi-engine -- --test-threads=1"
 end
 
@@ -137,6 +161,7 @@ namespace :rust_test do
   desc "run the engine's facade tests in parallel, which is the point of the runtime"
   task :facade do
     with_mlx
+    link_metallib_beside_test_binaries
     sh "cargo test -p torobi-engine --lib session::"
   end
 end
