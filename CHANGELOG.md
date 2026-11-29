@@ -10,6 +10,16 @@ between two versions people have.
 
 ## Unreleased
 
+### Changed
+
+- **A merged decoder keeps what its source says about stopping and chat.**
+  `export_model!(from:)` now carries `generation_config.json` (which
+  tokens end a reply), `chat_template.jinja` / `chat_template.json` and
+  `added_tokens.json` beside the weights, and writes no
+  sentence-transformers description (`modules.json`, `1_Pooling/`) for a
+  source whose architecture is a `...ForCausalLM`, since nothing about
+  pooling is true of one. Asking for a pooling still writes it.
+
 ### Fixed
 
 - **A model held in bf16 computed in f32.** Constants the engine made

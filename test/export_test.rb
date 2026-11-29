@@ -101,6 +101,51 @@ class ExportTest < Minitest::Test
     assert_equal "F32", tensors["l.weight"][:dtype]
   end
 
+  # What a merged decoder needs from its source: the config that says which
+  # tokens end a reply, and the chat template, in either of the places one lives.
+  def decoder_source
+    dir = File.join(@dir, "decoder")
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, "config.json"),
+               %({"architectures":["Qwen2ForCausalLM"],"hidden_size":#{DIM},"model_type":"qwen2"}))
+    File.write(File.join(dir, "tokenizer.json"), '{"version":"1.0"}')
+    File.write(File.join(dir, "vocab.json"), "{}")
+    File.write(File.join(dir, "merges.txt"), "#version: 0.2")
+    File.write(File.join(dir, "added_tokens.json"), '{"<|im_end|>":151645}')
+    File.write(File.join(dir, "generation_config.json"), '{"eos_token_id":[151645,151643]}')
+    File.write(File.join(dir, "chat_template.jinja"), "{{ messages }}")
+    dir
+  end
+
+  def test_a_decoder_carries_its_generation_config_and_chat_template
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source)
+
+    %w[config.json tokenizer.json vocab.json merges.txt added_tokens.json generation_config.json
+       chat_template.jinja model.safetensors].each do |name|
+      assert_path_exists File.join(out, name), "#{name} is missing"
+    end
+    assert_equal '{"eos_token_id":[151645,151643]}',
+                 File.read(File.join(out, "generation_config.json"))
+  end
+
+  def test_a_decoder_is_not_described_as_an_embedder
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source)
+
+    %w[modules.json 1_Pooling/config.json config_sentence_transformers.json].each do |name|
+      refute_path_exists File.join(out, name), "#{name} describes pooling, and a decoder has none"
+    end
+  end
+
+  def test_asking_for_a_pooling_describes_one_even_for_a_decoder
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source, pooling: :mean, pooling_dim: DIM)
+
+    assert_path_exists File.join(out, "modules.json")
+    assert_path_exists File.join(out, "1_Pooling", "config.json")
+  end
+
   # Not written by this code, so that keys it does not know about survive.
   def test_the_source_pooling_travels_whole
     out = File.join(@dir, "out")
