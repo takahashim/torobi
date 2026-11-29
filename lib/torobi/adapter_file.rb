@@ -39,8 +39,7 @@ module Torobi
       "use_dora" => [false, "it also trains a magnitude vector per weight"],
       "bias" => ["none", "it trains biases too"],
       "fan_in_fan_out" => [false, "its weights are stored transposed"],
-      "modules_to_save" => [nil, "it saves whole modules beside the low-rank matrices"],
-      "trainable_token_indices" => [nil, "it trains rows of the embedding table"]
+      "modules_to_save" => [nil, "it saves whole modules beside the low-rank matrices"]
     }.freeze
 
     attr_reader :config, :tensors
@@ -84,7 +83,27 @@ module Torobi
         raise ConfigError, "#{where}#{key} gives some layers another rank or alpha than " \
                            "the rest, which a Torobi::LoRA does not say"
       end
-      LoRA.new(rank: config.fetch("r"), alpha: config.fetch("lora_alpha"), on: targets)
+      LoRA.new(rank: config.fetch("r"), alpha: config.fetch("lora_alpha"), on: targets,
+               dropout: config["lora_dropout"] || 0.0, tokens: trained_tokens)
+    end
+
+    # The tokens whose rows it trains (`trainable_token_indices`): a list of ids, or ids by
+    # module, which must be the same for each module, as a `Torobi::LoRA` trains one set.
+    def trained_tokens
+      given = config["trainable_token_indices"]
+      case given
+      when nil then []
+      when Array then given
+      when Hash
+        sets = given.values.uniq
+        return sets.first if sets.size == 1
+
+        raise ConfigError,
+              "#{where}trainable_token_indices names different tokens for different modules, " \
+              "which a Torobi::LoRA does not say"
+      else
+        raise ConfigError, "#{where}trainable_token_indices is #{given.inspect}"
+      end
     end
 
     # Reads the file as safetensors, to `{ name => TensorData }` in f32:
@@ -149,10 +168,13 @@ module Torobi
     def name_tensors(tensors)
       tensors.to_h do |name, tensor|
         path = name.delete_prefix(PREFIX).sub(/\.(lora_[AB])\.default\.weight\z/, '.\1.weight')
-        unless path.match?(/\.lora_[AB]\.weight\z/) && name.start_with?(PREFIX)
+                   .sub(/\.token_adapter\.#{LoRA.rows_name}(\.default)?\z/, ".#{LoRA.rows_name}")
+        known = path.match?(/\.lora_[AB]\.weight\z|\.#{LoRA.rows_name}\z/)
+        unless known && name.start_with?(PREFIX)
           raise ConfigError,
                 "#{name.inspect} is not one of the low-rank matrices " \
-                "(base_model.model.<module>.lora_A.weight and lora_B); " \
+                "(base_model.model.<module>.lora_A.weight and lora_B) or trained rows " \
+                "(<module>.token_adapter.trainable_tokens_delta); " \
                 "what else the file holds is not read"
         end
         [path, tensor]

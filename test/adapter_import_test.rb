@@ -168,7 +168,6 @@ class AdapterImportTest < Minitest::Test
       { "use_dora" => true } => /use_dora/,
       { "bias" => "all" } => /bias/,
       { "modules_to_save" => ["lm_head"] } => /modules_to_save/,
-      { "trainable_token_indices" => [151_645] } => /trainable_token_indices/,
       { "peft_type" => "IA3" } => /only LORA/
     }.each do |change, message|
       error = assert_raises(Torobi::ConfigError) { Torobi::AdapterFile.new(base.merge(change), {}) }

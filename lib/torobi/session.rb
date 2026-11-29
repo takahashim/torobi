@@ -545,6 +545,10 @@ module Torobi
 
       atomically do
         file.tensors.map do |name, tensor|
+          if name.end_with?(".#{LoRA.rows_name}")
+            tensor = rows_as_difference(declared.fetch(name), tensor,
+                                        adapter)
+          end
           put(declared.fetch(name), tensor)
           declared.fetch(name)
         end
@@ -791,6 +795,15 @@ module Torobi
         [name, delta.shape, Export.rows_of(trained, adapter.tokens).flatten]
       end
       Export.add_token_rows_to_adapter(dir, written)
+    end
+
+    # PEFT's file holds the rows themselves, and this run holds them as a difference from the
+    # table's.
+    def rows_as_difference(delta_path, tensor, adapter)
+      table = fetch("#{delta_path.delete_suffix(".#{LoRA.rows_name}")}.weight")
+      original = Export.rows_of(table, adapter.tokens).flatten
+      saved = tensor.bytes.unpack("e*")
+      TensorData.new(tensor.shape, saved.each_with_index.map { |v, i| v - original[i] }.pack("e*"))
     end
 
     # Writes what an adapter's rows are into the tables they are rows of, for a merged export,
