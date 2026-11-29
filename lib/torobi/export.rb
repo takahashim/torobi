@@ -239,6 +239,10 @@ module Torobi
         differences << "target_modules #{saved.on.sort.inspect} " \
                        "(declared #{declared.on.sort.inspect})"
       end
+      unless saved.tokens.sort == declared.tokens.sort
+        differences << "trainable_token_indices #{saved.tokens.sort.inspect} " \
+                       "(declared #{declared.tokens.sort.inspect})"
+      end
       return if differences.empty?
 
       raise ConfigError,

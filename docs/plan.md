@@ -3972,4 +3972,11 @@ manifest の `parameters[].saved` に書いたかどうかを残す(無いもの
 値そのものは検証できないので、同じ重みでセッションを開くのは呼び手の責任とした(config の digest は重みを含まない)。
 書かなかったパラメータがこのセッションで学習対象なら拒否する(モーメントの帰る先がない)。
 
->>>>>>> e799351 (feat(checkpoint): checkpoint! can write the trained parameters only)
+### 15.82 トークン行つきのアダプタを読み戻す(2026-11-29)
+
+15.79 で書き出せるようになった `trainable_token_indices` を、`AdapterFile` と `import_adapter!` が読む。
+`trainable_token_indices` はリストでも dict(モジュール名ごと)でもよい。
+PEFT のファイルには差分ではなく置き換えた行そのもの(`token_adapter.trainable_tokens_delta`)が入っているので、
+セッションが持つ差分(表の行との差)に直して取り込む。
+宣言したアダプタのトークンがファイルと違えば、rank や alpha と同じく拒否する。
+`lora_dropout` も `LoRA#dropout` に読む。

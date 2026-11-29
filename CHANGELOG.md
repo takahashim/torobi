@@ -36,9 +36,15 @@ between two versions people have.
   (a file in f16 or bf16 is widened). The adapter the run declared is held to
   the file's rank, alpha and target modules, since the scale is in the graph
   and a mismatch would load as another function. What is not a plain LoRA
-  (`use_rslora`, `use_dora`, trained biases or embedding rows,
-  `modules_to_save`, a rank or alpha per layer, a regular expression for
-  `target_modules`) is refused with the key's name, not read as one.
+  (`use_rslora`, `use_dora`, trained biases, `modules_to_save`, a rank or alpha
+  per layer, a regular expression for `target_modules`) is refused with the
+  key's name, not read as one.
+- **Reading back an adapter that trains rows of the embedding table.** A file with
+  `trainable_token_indices` (a list, or a dict by module) is read into a `LoRA` with
+  `tokens:`, and `import_adapter!` takes the rows PEFT saved
+  (`token_adapter.trainable_tokens_delta`, the rows themselves) as the difference from
+  the table that the session holds them as. The file's `lora_dropout` is read into
+  `LoRA#dropout`; the declared adapter is held to the file's tokens too.
 - **A model can be exported as bf16 or f16.** `export_model!(dir, dtype: :bf16)` writes the weights
   rounded once to that type, half the size of the f32 they were always written as (a 7B model: 15 GB
   against 30). A merge is computed in f32 first. `:f32` is the default.
