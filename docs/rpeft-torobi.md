@@ -205,11 +205,12 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 
 ## 9. rpeft 本体への提案(作る前ではなく、動くものを添えて出す)
 
-動くコードがあるほうが通りやすく、フォークで抱えたくもないので、**rpeft-torobi が第 1 段で動いた時点で**、次の 3 つを 1 つの issue(か小さな PR 3 つ)にして koic さんに出す。
+動くコードがあるほうが通りやすく、フォークで抱えたくもないので、**rpeft-torobi が第 1 段で動いた時点で**、次の 2 つを 1 つの issue(か小さな PR 2 つ)にして koic さんに出す(話自体は、別途進めている)。
 
 1. **backend が必須ライブラリと診断を申告できるようにする**(`required_libraries` のような、省略可の口。省略時は今の 5 つ)。
 2. **`export_gguf` を backend を通す**(`backend.export_gguf(config)`。既定の backend は今の `GGUF.export` を呼ぶだけ。既存の利用者の動作は変わらない)。
-3. **`pycall` を必須の依存から外す**(`Backend::Python` が最初に使うときに読む。`rpeft` の gemspec は今 `pycall ~> 1.5` と `fiddle` を要求する)。**PyCall の gem が、Python の無い環境で install できるか**は**確かめていない**。できなければ、これが最初の関門になる。
+(**`pycall` を必須の依存から外す提案は、要らなくなった。** 2026-11-29 に確かめた: `pycall` の gem は install に Python を使わず(`extconf.rb` は `have_func` と `create_makefile` だけ。要るのは C コンパイラ)、
+`require "rpeft"` は `pycall` を読まず、Python 以外の backend を差した run でも最後まで読まれない(`$LOADED_FEATURES` で確認)。`pycall` の gem への依存は rpeft-torobi の利用者にも残るが、**Python は要らない**。)
 
 ## 10. テスト
 
@@ -243,17 +244,18 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 | 素の PEFT の adapter | 何でも | LoRA の既定の形のみ(rsLoRA、DoRA などは断る) |
 | `Adapter#generate` | adapter を載せる | 第 1 段は merge してから(キャッシュ) |
 
-## 13. 決めてほしいこと / リスク
+## 13. 決まったこと / リスク
 
-**決めてほしいこと**
+**決まったこと**(2026-11-29)
 
-1. **gem の置き場所と名前**: `takahashim/rpeft-torobi` でよいか。ライセンスは torobi と同じ MIT でよいか。
-2. **opokay の gem の配布**: 本体のバイナリを入れる platform gem を作る(torobi の `script/build_platform_gem.rb` と同じ進め方)か、当面 `OPOKAY_BIN` / PATH に頼るか。第 1 段は後者でよい。
-3. **koic さんへ、いつ・どう話すか**: 動くものを添えてから(§9)で進めてよいか。
+1. gem は **`takahashim/rpeft-torobi`、MIT**(torobi と同じ)。
+2. opokay の配布は、**どちらでもよい**。第 1 段は `OPOKAY_BIN` / PATH に頼り、platform gem は第 2 段以降に考える。
+3. rpeft 本体への提案(§9)は、**別途進める**。
+4. **`pycall` の gem への依存は可。ただし Python は要らないこと**(§9 の確認のとおり、今の rpeft で満たせる)。
 
 **リスク**
 
-- **PyCall の gem が Python 無しで install できるか**(§9)。最初に確かめる。
+- **`pycall` の gem の install**: Python は要らないが、**C コンパイラと Ruby のヘッダ**は要る(ネイティブ拡張の gem の常)。Mac では確かめた。**Linux は未確認**。
 - **学習の速さ**: MLX の LoRA は mlx-lm で実績があるが、rpeft の既定(batch 4 × 512)での速さと peak は**未測定**。
 - **メモリ**: 16 GB の Mac で既定の設定が載るか。累積で逃げるが、遅くなる。
 - **merge 済みが f32**(§6)。
