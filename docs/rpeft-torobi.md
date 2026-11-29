@@ -228,7 +228,7 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 | 0 | **済み**: torobi(adapter の読み込み、dropout、書き出しの付属ファイル)と opokay(Qwen2 の Metal、worker の tokenize、`convert`)。どれも PR 前 | 部品が各々、実物で確かめてある |
 | 1 | **済み(2026-11-29)**: rpeft-torobi の骨組み、モデルの解決(キャッシュと Hub)、`detect_device`、`diagnostics`、`generate`(worker)、`merge_lora` | **学習済みの adapter(PEFT 形式)を、Python なしで merge して、生成できる** |
 | 2 | **済み(2026-11-29)**: `train_lora`: データの切り方、損失、optimizer、進捗、評価、checkpoint、保存 | **`RPEFT::LoRA.train` が Python なしで 1 本通る**(base + text / instruction。messages は instruct モデルまで) |
-| 3 | `export_gguf`(暫定の差し替え)、`Adapter#generate`(merge のキャッシュ) | rpeft の README の流れ(train → merge → generate → GGUF)が全部 Python なしで動く |
+| 3 | **済み(2026-11-29)**: `export_gguf`(暫定の差し替え)、`Adapter#generate`(merge のキャッシュ) | rpeft の README の流れ(train → merge → generate → GGUF)が全部 Python なしで動く |
 | 4 | rpeft への提案、`trainable_token_indices`(torobi)、`Adapter#generate` の第 2 段(opokay)、bf16 のまま書き出す(torobi) | 残りの差をなくす。Python の backend との差は表(§12)だけになる |
 
 ## 12. rpeft との差(README に書くもの)
@@ -275,4 +275,8 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 - 学習の検査: バッチを part に分けた勾配がバッチ全体のものと一致(1e-4 以内)、中断から再開した run が連続した run と一致(1e-5 以内)、学習率が `peak * (total - step) / total`。
   再開は、チェックポイントが記録した optimizer(その時の学習率を含む)でセッションを開く必要がある(torobi の `restore` がそれ以外を断る)。
 - 分かったこと: チェックポイントは**全パラメータ**を書く(base も)ので、0.5B の f32 で約 2 GB。1 つずつだけ残す。LoRA だけを書く軽い形は torobi の仕事。
+- **段階 3 を実物で確かめた**: 学習して merge した Qwen2.5-0.5B を `Model#export_gguf(quantize: :q8_0)` で書き出す(4.4 秒、506 MiB)。公式の `gguf` のリーダーで 290 テンソル、語彙 151,936 個、
+  `chat_template: false` でチャットテンプレートが無い。rpeft の CLI も通る(`rpeft-torobi doctor` は `Python: not used`、`lora train`、`lora merge`、`export gguf`)。
+  差し替えたのは `GGUF.export` の 4 か所だけで、rpeft の検査(アダプタを断る、出力が既存なら断る)、staging、検証、hard link での公開はそのまま。
+  K-quant(`q4_k_m` など)は bf16 を `opokay convert` で書いて `llama-quantize` に渡す形だが、**`llama-quantize` が手元に無く、実物では未確認**(引数の組み立てはテストで確認)。
 
