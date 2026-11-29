@@ -19,6 +19,17 @@ between two versions people have.
   the adapter written for PEFT now says the value it was trained with.
   `GradCache` refuses a graph that has a dropout, since it encodes every
   part twice and the two have to agree.
+- **Reading an adapter back.** `Session#import_adapter!(dir, adapter:)`
+  puts the matrices of an adapter PEFT saved (`export_adapter!` writes
+  one, and so does PEFT) into a run that declared the same adapter, and
+  `Torobi::AdapterFile.read(dir)` reads one without a run: its config as
+  a `Torobi::LoRA`, the base model it names, and its matrices in f32
+  (a file in f16 or bf16 is widened). The adapter the run declared is held to
+  the file's rank, alpha and target modules, since the scale is in the graph
+  and a mismatch would load as another function. What is not a plain LoRA
+  (`use_rslora`, `use_dora`, trained biases or embedding rows,
+  `modules_to_save`, a rank or alpha per layer, a regular expression for
+  `target_modules`) is refused with the key's name, not read as one.
 
 ### Fixed
 
