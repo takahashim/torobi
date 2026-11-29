@@ -322,6 +322,18 @@ impl SessionCore {
         crate::export::write(&self.plan, self.state.params(), model, dir, merge)
     }
 
+    /// [`Self::export_model`] with the weights stored as `dtype` ("f32", "bf16" or "f16").
+    pub(crate) fn export_model_as(
+        &self,
+        model: &str,
+        dir: &str,
+        merge: Option<f32>,
+        dtype: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let dtype = crate::export::dtype_named(dtype)?;
+        crate::export::write_as(&self.plan, self.state.params(), model, dir, merge, dtype)
+    }
+
     /// Writes one model's adapter alone, as PEFT names it.
     pub(crate) fn export_adapter(&self, model: &str, dir: &str) -> Result<Vec<(String, String)>> {
         crate::export::write_adapter(&self.plan, self.state.params(), model, dir)
@@ -629,6 +641,17 @@ impl Session {
     /// file, stripping the GraphConfig model name from each path.
     pub fn export_model(&self, model: &str, dir: &str, merge: Option<f32>) -> Outcome<Vec<(String, String)>> {
         self.gated(|core| core.export_model(model, dir, merge))
+    }
+
+    /// [`Self::export_model`] with the weights stored as `dtype` ("f32", "bf16" or "f16").
+    pub fn export_model_as(
+        &self,
+        model: &str,
+        dir: &str,
+        merge: Option<f32>,
+        dtype: &str,
+    ) -> Outcome<Vec<(String, String)>> {
+        self.gated(|core| core.export_model_as(model, dir, merge, dtype))
     }
 
     /// Writes one model's adapter alone, as PEFT names it.

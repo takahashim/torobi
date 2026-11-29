@@ -370,6 +370,40 @@ class ExportTest < Minitest::Test
     assert_equal [6.5, 13.0], tensors["head.weight"][:data]
   end
 
+  # A model is written as the dtype asked for, rounded once: half the size in bf16 or f16, what a
+  # published checkpoint usually is. 6.5 and 13 are exact in both.
+  def test_a_merged_model_can_be_written_as_bf16_or_f16
+    adapter, config, params = adapted
+    sizes = {}
+    { f32: "F32", bf16: "BF16", f16: "F16" }.each do |dtype, name|
+      out = File.join(@dir, "merged-#{dtype}")
+      Torobi::Session.open(config, weights: { params: }) do |s|
+        s.export_model!(out, merge: adapter, pooling: :mean, pooling_dim: 2, dtype:)
+      end
+      file = File.join(out, "model.safetensors")
+      header_length = File.binread(file, 8).unpack1("Q<")
+      header = JSON.parse(File.binread(file)[8, header_length])
+
+      assert_equal name, header["head.weight"]["dtype"], dtype.to_s
+      sizes[dtype] = File.size(file) - 8 - header_length
+    end
+
+    assert_operator sizes[:bf16], :<, sizes[:f32]
+    assert_equal sizes[:bf16], sizes[:f16]
+  end
+
+  def test_the_dtype_a_model_is_written_as_is_one_of_three
+    adapter, config, params = adapted
+    Torobi::Session.open(config, weights: { params: }) do |s|
+      error = assert_raises(Torobi::ConfigError) do
+        s.export_model!(File.join(@dir, "x"), merge: adapter, pooling: :mean, pooling_dim: 2,
+dtype: :int8)
+      end
+
+      assert_match(/f32, :bf16 or :f16/, error.message)
+    end
+  end
+
   def test_the_adapter_alone_is_written_as_peft_reads_it
     adapter, config, params = adapted
     out = File.join(@dir, "adapter")
