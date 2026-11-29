@@ -151,7 +151,7 @@ module Torobi
     # PEFT trains these as the rows themselves, started from the table's. Held here as a
     # difference from the table's, started at zero, so that nothing has to be copied out of a
     # checkpoint to begin: what a row is, is the table's plus this. `Session#export_adapter!`
-    # and `import_adapter!` translate at the boundary.
+    # translates at the boundary; `import_adapter!` does not yet read these rows.
     #
     # `ids` is what the model reads (`[rows, seq]`, i32) and the result is what is added to its
     # embeddings. A token's rows are found in the graph from the ids (`relu(1 - |id - token|)`

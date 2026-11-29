@@ -501,6 +501,54 @@ module Torobi
       end
     end
 
+    # Reads an adapter PEFT saved (`export_adapter!` is one, so is any
+    # PEFT's) into the run's own: the other half of passing one on.
+    #
+    #   Session.open(config, pretrained: { m: base }, fresh: adapter.fresh(config)) do |s|
+    #     s.import_adapter!("out/adapter", adapter:)
+    #
+    # The run has declared its adapter (`adapter:` is the `Torobi::LoRA`
+    # the graph was built with) and `fresh:` made the matrices from their
+    # initializers; this puts the saved ones in their place. **The adapter
+    # given is held to what the file says**: the scale `alpha / rank` is in
+    # the graph, so a file trained at another rank or alpha, or on other
+    # linears, would load and compute something else. A matrix the file
+    # lacks, or one it has that the graph does not, is refused with its
+    # name, and nothing is written until every name has been checked.
+    #
+    # Returns the paths written. The dropout is not compared: it is how an
+    # adapter was trained, not what it is.
+    def import_adapter!(dir, adapter:, model: nil)
+      unless adapter.is_a?(LoRA)
+        raise ArgumentError,
+              "adapter: is the Torobi::LoRA the graph was built with, got #{adapter.inspect}"
+      end
+
+      paths = @native.parameter_paths
+      model = (model || Export.sole_model(paths)).to_s
+      file = AdapterFile.read(dir)
+      Export.check_same_adapter!(adapter, file.lora, dir)
+
+      declared = paths.select { |path| path.start_with?("#{model}.") && LoRA.adapted?(path) }
+                      .to_h { |path| [path.delete_prefix("#{model}."), path] }
+      Export.check_same_matrices!(declared.keys, file.tensors.keys, dir)
+      # Every shape before any write, so that a refusal leaves the run as it was.
+      file.tensors.each do |name, tensor|
+        held = fetch(declared.fetch(name)).shape
+        next if held == tensor.shape
+
+        raise ConfigError,
+              "#{name} in #{dir} is #{tensor.shape.inspect}, and this run's is #{held.inspect}"
+      end
+
+      atomically do
+        file.tensors.map do |name, tensor|
+          put(declared.fetch(name), tensor)
+          declared.fetch(name)
+        end
+      end
+    end
+
     # Writes the run's state to `dir`, atomically: parameters, optimizer
     # slots, the step counts, the description they belong to, and this
     # run's provenance. Returns the `Torobi::Checkpoint` written.

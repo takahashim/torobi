@@ -54,6 +54,7 @@ else
   require_relative "torobi/replay"
   require_relative "torobi/runner"
   require_relative "torobi/export"
+  require_relative "torobi/adapter_file"
   require_relative "torobi/grad_cache"
   require_relative "torobi/freshness"
   Torobi::Freshness.warn!
