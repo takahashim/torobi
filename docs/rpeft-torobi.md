@@ -30,7 +30,7 @@ torobi          opokay
 
 言えないこと(§9):
 
-- rpeft の学習そのものを再現する部分(データの切り方、損失、optimizer、進捗の出し方)は、設計はあるが**実装していない**。
+- 学習(§5)は実装した(rpeft-torobi 0.0.1)。**未確認**: HF Trainer との損失の曲線の比較(乱数が違うので同じ値にはならない)、1B を超えるモデル、`quantize:`。
 - **base モデルを messages で学習するときの `trainable_token_indices`** は torobi に無い。第 1 段では断る(§5.5)。
 - Hub からのダウンロード、`Adapter#generate`(merge せずに adapter を載せた生成)は、ここで決めた形で**作るもの**で、動くものはまだ無い。
 
@@ -226,8 +226,8 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 | 段 | 作るもの | 言えること |
 | --- | --- | --- |
 | 0 | **済み**: torobi(adapter の読み込み、dropout、書き出しの付属ファイル)と opokay(Qwen2 の Metal、worker の tokenize、`convert`)。どれも PR 前 | 部品が各々、実物で確かめてある |
-| 1 | rpeft-torobi の骨組み、モデルの解決(キャッシュと Hub)、`detect_device`、`diagnostics`、`generate`(worker)、`merge_lora` | **学習済みの adapter(PEFT 形式)を、Python なしで merge して、生成できる** |
-| 2 | `train_lora`: データの切り方、損失、optimizer、進捗、評価、checkpoint、保存 | **`RPEFT::LoRA.train` が Python なしで 1 本通る**(base + text / instruction。messages は instruct モデルまで) |
+| 1 | **済み(2026-11-29)**: rpeft-torobi の骨組み、モデルの解決(キャッシュと Hub)、`detect_device`、`diagnostics`、`generate`(worker)、`merge_lora` | **学習済みの adapter(PEFT 形式)を、Python なしで merge して、生成できる** |
+| 2 | **済み(2026-11-29)**: `train_lora`: データの切り方、損失、optimizer、進捗、評価、checkpoint、保存 | **`RPEFT::LoRA.train` が Python なしで 1 本通る**(base + text / instruction。messages は instruct モデルまで) |
 | 3 | `export_gguf`(暫定の差し替え)、`Adapter#generate`(merge のキャッシュ) | rpeft の README の流れ(train → merge → generate → GGUF)が全部 Python なしで動く |
 | 4 | rpeft への提案、`trainable_token_indices`(torobi)、`Adapter#generate` の第 2 段(opokay)、bf16 のまま書き出す(torobi) | 残りの差をなくす。Python の backend との差は表(§12)だけになる |
 
@@ -268,3 +268,11 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 - `opokay convert`: f16 で 4.7 秒、Q8_0 で 1.8 秒。公式の変換器の出力と **テンソル 290 個がバイト単位で一致**(f32 / f16 / bf16 / Q8_0)。llama.cpp(`918fe46`、Metal)で読め、トークン列は 8 つの文で HF と同じ。
 - torobi: 実物の adapter(Qwen2.5-0.5B、rank 8、96 行列)を実物のグラフに `import_adapter!` で読み込み、値がファイルと一致。
 - 手元の注意: 検証の GGUF は 1 つ 1〜2 GiB。並べるとディスクが埋まる(今回、公式の変換が失敗して気づいた)。
+- **段階 1 と 2 を実物で確かめた**(rpeft-torobi、Qwen2.5-0.5B、`RPEFT::LoRA.train` を通して): rpeft の `examples/ruby_answers.jsonl` と rpeft の既定
+  (rank 8、alpha 16、dropout 0.05、3 エポック、batch 4、max_length 512)で、**30 ステップを 24 秒、デバイスのピーク 3.7 GiB**。損失は 1.90 から 0.73、
+  学習率は直線で 0 まで。続けて `Adapter#merge`(10 秒)、生成: base は Python の説明を返し、adapter と merge 済みはどちらも `[1, 2, 3, 4].min\n# => 1`
+  (rpeft の README が示す挙動)。merge の重みは独立に計算した `W + (alpha / r) B A` と 5e-8 で一致。
+- 学習の検査: バッチを part に分けた勾配がバッチ全体のものと一致(1e-4 以内)、中断から再開した run が連続した run と一致(1e-5 以内)、学習率が `peak * (total - step) / total`。
+  再開は、チェックポイントが記録した optimizer(その時の学習率を含む)でセッションを開く必要がある(torobi の `restore` がそれ以外を断る)。
+- 分かったこと: チェックポイントは**全パラメータ**を書く(base も)ので、0.5B の f32 で約 2 GB。1 つずつだけ残す。LoRA だけを書く軽い形は torobi の仕事。
+
