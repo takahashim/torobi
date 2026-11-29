@@ -246,6 +246,8 @@ fn symlink(original: &Path, link: &Path) -> std::io::Result<()> {
 /// build scripts no direct way to ask.
 fn profile_dir() -> Option<PathBuf> {
     let out = PathBuf::from(env::var("OUT_DIR").ok()?);
-    // .../target/<profile>/build/<pkg>-<hash>/out
-    Some(out.parent()?.parent()?.parent()?.to_path_buf())
+    // .../target/<profile>/build/<pkg>-<hash>/out, and since cargo 1.100
+    // .../target/<profile>/build/<pkg>/<hash>/out: the profile directory is
+    // what the `build` directory is in, however deep OUT_DIR is under it.
+    out.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "build"))?.parent().map(Path::to_path_buf)
 }
