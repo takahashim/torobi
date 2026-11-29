@@ -143,8 +143,87 @@ module Torobi
             "write the adapter alone with export_adapter!."
     end
 
-    # What an adapter is multiplied by before it is added: a `LoRA`'s own
-    # scale, or a number for whoever has only that.
+    # The rows an adapter trains, where a session holds them: `[module, delta, table]` for each,
+    # as session paths ("m.model.embed_tokens", "m.model.embed_tokens.trainable_tokens_delta",
+    # "m.model.embed_tokens.weight").
+    def self.token_rows(paths, model)
+      suffix = ".#{LoRA.rows_name}"
+      paths.select { |path| path.start_with?("#{model}.") && path.end_with?(suffix) }.map do |delta|
+        owner = delta.delete_suffix(suffix)
+        [owner.delete_prefix("#{model}."), delta, "#{owner}.weight"]
+      end
+    end
+
+    # The rows of `table` (a TensorData of [vocab, dim]) that are `tokens`, as arrays of floats.
+    def self.rows_of(table, tokens)
+      dim = table.shape.last
+      tokens.map do |token|
+        offset = token * dim * 4
+        if offset + (dim * 4) > table.bytes.bytesize
+          raise ConfigError, "token #{token} is not in a table of #{table.shape.first} rows"
+        end
+
+        table.bytes.byteslice(offset, dim * 4).unpack("e*")
+      end
+    end
+
+    # `table` with its `tokens` rows made what they are plus `delta`'s rows.
+    def self.with_rows_added(table, tokens, delta)
+      dim = table.shape.last
+      bytes = table.bytes.dup
+      rows_of(table, tokens).each_with_index do |row, i|
+        added = delta.bytes.byteslice(i * dim * 4, dim * 4).unpack("e*")
+        bytes[tokens[i] * dim * 4, dim * 4] = row.zip(added).map { |a, b| a + b }.pack("e*")
+      end
+      TensorData.new(table.shape, bytes)
+    end
+
+    # The rows as PEFT saves them (`token_adapter.trainable_tokens_delta`): the rows themselves,
+    # as they are after training. Added to the file the engine wrote beside the matrices.
+    def self.add_token_rows_to_adapter(dir, rows)
+      path = File.join(dir, "adapter_model.safetensors")
+      tensors = read_safetensors(path)
+      rows.each do |name, shape, values|
+        tensors["base_model.model.#{name}.token_adapter.#{LoRA.rows_name}"] =
+          [shape, values.pack("e*")]
+      end
+      write_safetensors(path, tensors)
+    end
+
+    # Float32 tensors only, which is what the engine writes and what is written back:
+    # `{ name => [shape, bytes] }`.
+    def self.read_safetensors(path)
+      File.open(path, "rb") do |io|
+        header = JSON.parse(io.read(io.read(8).unpack1("Q<")))
+        base = io.pos
+        header.except("__metadata__").to_h do |name, entry|
+          unless entry["dtype"] == "F32"
+            raise ConfigError,
+                  "#{path}: #{name} is #{entry["dtype"]}; an adapter the engine writes is F32"
+          end
+
+          from, to = entry["data_offsets"]
+          io.seek(base + from)
+          [name, [entry["shape"], io.read(to - from)]]
+        end
+      end
+    end
+
+    def self.write_safetensors(path, tensors)
+      offset = 0
+      header = tensors.to_h do |name, (shape, bytes)|
+        entry = { "dtype" => "F32", "shape" => shape,
+                  "data_offsets" => [offset, offset + bytes.bytesize] }
+        offset += bytes.bytesize
+        [name, entry]
+      end
+      # (as PEFT writes it: the format named, which `safetensors` loaders for PyTorch read)
+      header = { "__metadata__" => { "format" => "pt" } }.merge(header)
+      json = JSON.generate(header)
+      json += " " * ((8 - (json.bytesize % 8)) % 8)
+      File.binwrite(path, [json.bytesize].pack("Q<") + json + tensors.values.map(&:last).join)
+    end
+
     # That the adapter a run declared is the one a file holds: the rank,
     # the alpha (which is the scale), and the linears. The graph has them
     # built in, so a file that differs would be read as the wrong function.
@@ -183,6 +262,8 @@ module Torobi
       raise ConfigError, "the matrices in #{dir} are not this run's (#{said.join("; ")})"
     end
 
+    # What an adapter is multiplied by before it is added: a `LoRA`'s own
+    # scale, or a number for whoever has only that.
     def self.scale_of(merge)
       return merge.scale if merge.respond_to?(:scale)
       return Float(merge) if merge.is_a?(Numeric)
@@ -203,12 +284,12 @@ module Torobi
     # What is not here is as deliberate: no bias (the adapter trains
     # none), plain initialization, and the matrices' own dtype left to the
     # file. The dropout is the adapter's own, as PEFT's `lora_dropout`.
-    def self.adapter_config(adapter, base: nil, task_type: nil)
+    def self.adapter_config(adapter, base: nil, task_type: nil, token_modules: nil)
       unless adapter.is_a?(LoRA)
         raise ArgumentError, "adapter: is a Torobi::LoRA, got #{adapter.inspect}"
       end
 
-      {
+      config = {
         "peft_type" => "LORA",
         "task_type" => task_type&.to_s,
         "base_model_name_or_path" => base&.to_s,
@@ -229,12 +310,26 @@ module Torobi
         "layers_pattern" => nil,
         "revision" => nil
       }
+      return config unless adapter.tokens?
+
+      # PEFT's `trainable_token_indices`: the ids alone say them for the embedding table (and an
+      # output layer tied to it), and a hash of module name to ids when the output layer has rows
+      # of its own.
+      config["trainable_token_indices"] =
+        if token_modules && token_modules.size > 1
+          token_modules.to_h do |m|
+            [m, adapter.tokens]
+          end
+        else
+          adapter.tokens
+        end
+      config
     end
 
     # Writes that config into `dir`, beside what the engine wrote, and
     # returns its path.
-    def self.write_adapter_config(dir, adapter, base: nil, task_type: nil)
-      config = adapter_config(adapter, base:, task_type:)
+    def self.write_adapter_config(dir, adapter, base: nil, task_type: nil, token_modules: nil)
+      config = adapter_config(adapter, base:, task_type:, token_modules:)
       FileUtils.mkdir_p(dir)
       path = File.join(dir, "adapter_config.json")
       File.write(path, "#{JSON.pretty_generate(config)}\n")

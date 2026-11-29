@@ -12,6 +12,15 @@ between two versions people have.
 
 ### Added
 
+- **An adapter can train rows of the embedding table.** `Torobi::LoRA.new(tokens: [id, ...])` is
+  PEFT's `trainable_token_indices`: the rows of those tokens (and, when the table is the output
+  layer, their columns of the scores; for a model with an output layer of its own, its rows too)
+  are trained with the adapter. rpeft trains the end-of-turn token's row this way when a base
+  model that never writes it is trained on chat data. Held as a difference from the table's rows,
+  started at zero; the model with the difference added answers as the model with the rows
+  replaced does. `export_adapter!` writes them as PEFT does and `export_model!(merge: adapter)`
+  puts them into the table. `Llama.batch(config, rows, seq:, adapter:)` carries what the graph
+  reads for them.
 - **LoRA dropout.** `Torobi::LoRA.new(rank:, on:, dropout: 0.05)` is
   PEFT's `lora_dropout`: the input of the low-rank path is dropped out
   in training, a mask for each adapted linear, and not in an

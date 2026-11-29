@@ -457,7 +457,13 @@ module Torobi
       scale = merge && Export.scale_of(merge)
       Export.refuse_adapted!(model, paths) unless scale
       atomically do
-        written = @native.export_model(model, dir.to_s, scale)
+        originals = merge_token_rows(model, paths, merge)
+        begin
+          written = @native.export_model(model, dir.to_s, scale)
+        ensure
+          # The run goes on as it was: the rows are in the file, and are not in the run twice.
+          originals.each { |path, table| put(path, table) }
+        end
         carried = Export.new(dir, from:, pooling:, pooling_dim:).publish
         # Last, so that a record of an export is a record of one that is
         # on disk whole.
@@ -482,10 +488,13 @@ module Torobi
     def export_adapter!(dir, adapter:, model: nil, base: nil, task_type: nil)
       paths = @native.parameter_paths
       model = (model || Export.sole_model(paths)).to_s
-      config = Export.adapter_config(adapter, base:, task_type:)
+      rows = Export.token_rows(paths, model)
+      modules = rows.map(&:first)
+      config = Export.adapter_config(adapter, base:, task_type:, token_modules: modules)
       atomically do
         written = @native.export_adapter(model, dir.to_s)
-        Export.write_adapter_config(dir, adapter, base:, task_type:)
+        add_token_rows(dir, adapter, rows)
+        Export.write_adapter_config(dir, adapter, base:, task_type:, token_modules: modules)
         @journal&.note(step: @native.step, event: "exported_adapter", model:,
                        paths: written.map(&:last), config:)
         written.to_h
@@ -754,6 +763,46 @@ module Torobi
     #
     # What it costs in responsiveness is bounded by one step, which is the
     # granularity a span is interruptible at anyway.
+    # An adapter that trains rows of a table writes them into the adapter file as PEFT does:
+    # the table's rows with the difference added, which is what PEFT's
+    # `trainable_tokens_delta` holds.
+    def add_token_rows(dir, adapter, rows)
+      return if rows.empty?
+
+      unless adapter.tokens?
+        raise ConfigError,
+              "the model trains rows (#{rows.map(&:first).join(", ")}) and the adapter given " \
+              "trains none"
+      end
+
+      written = rows.map do |name, delta_path, table_path|
+        delta = fetch(delta_path)
+        trained = Export.with_rows_added(fetch(table_path), adapter.tokens, delta)
+        [name, delta.shape, Export.rows_of(trained, adapter.tokens).flatten]
+      end
+      Export.add_token_rows_to_adapter(dir, written)
+    end
+
+    # Writes what an adapter's rows are into the tables they are rows of, for a merged export,
+    # and returns the tables as they were, to be put back.
+    def merge_token_rows(model, paths, merge)
+      rows = Export.token_rows(paths, model)
+      return {} if rows.empty?
+
+      unless merge.is_a?(LoRA) && merge.tokens?
+        raise ConfigError,
+              "model #{model.inspect} trains rows of a table, which a merge needs the adapter " \
+              "for " \
+              "(merge: the Torobi::LoRA, not its scale): it is what knows which rows they are"
+      end
+
+      rows.to_h do |_, delta_path, table_path|
+        table = fetch(table_path)
+        put(table_path, Export.with_rows_added(table, merge.tokens, fetch(delta_path)))
+        [table_path, table]
+      end
+    end
+
     def atomically(&)
       Thread.handle_interrupt(Object => :never, &)
     end
