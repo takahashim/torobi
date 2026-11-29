@@ -78,6 +78,15 @@ pub struct ParameterEntry {
     /// precision is not the parameter that was saved.
     pub dtype: String,
     pub trained: bool,
+    /// Whether the parameter's values are in parameters.safetensors. A light
+    /// checkpoint keeps only the trained ones; the rest are what the
+    /// session was opened with, and restoring leaves them as they are.
+    #[serde(default = "saved_by_default")]
+    pub saved: bool,
+}
+
+fn saved_by_default() -> bool {
+    true
 }
 
 /// The state a checkpoint holds, on its way in or out.
@@ -101,6 +110,11 @@ pub struct State<'a> {
     pub seed: u64,
     /// The caller's own record, written verbatim.
     pub run: serde_json::Value,
+    /// Write only the trained parameters (and the optimizer's slots, which
+    /// are for those alone). What a LoRA run changes is a few megabytes of
+    /// a model of gigabytes, and every other parameter is the one it was
+    /// opened with: written again at every checkpoint, it is the cost.
+    pub light: bool,
 }
 
 impl Manifest {
@@ -133,6 +147,7 @@ impl Manifest {
                         shape: array.shape().to_vec(),
                         dtype: dtype.to_string(),
                         trained: state.argnums.contains(&(i as i32)),
+                        saved: !state.light || state.argnums.contains(&(i as i32)),
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -170,7 +185,12 @@ fn lay_out(staging: &Path, state: &State<'_>) -> Result<()> {
     std::fs::write(staging.join(GRAPH_FILE), state.graph_json).context("writing the graph")?;
 
     Array::save_safetensors(
-        state.parameters.iter().map(|(path, array)| (path, *array)),
+        state
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !state.light || state.argnums.contains(&(*i as i32)))
+            .map(|(_, (path, array))| (path, *array)),
         None,
         staging.join("parameters.safetensors"),
     )
@@ -340,6 +360,22 @@ impl Loaded {
                 path,
                 entry.path
             );
+            if !entry.saved {
+                // A light checkpoint: this one is the session's own. What it
+                // recorded must still be what the session holds.
+                anyhow::ensure!(
+                    entry.shape == run.params[i].shape()
+                        && Some(entry.dtype.as_str()) == dtype_spelling(run.params[i].dtype()),
+                    "parameter {path:?} was not saved in this checkpoint, and the session's \
+                     is not the shape and type it was written beside"
+                );
+                anyhow::ensure!(
+                    !run.argnums.contains(&(i as i32)),
+                    "parameter {path:?} is trained here and was not saved in this checkpoint"
+                );
+                params.push(run.params[i].clone());
+                continue;
+            }
             let array = self
                 .parameters
                 .get(path)
@@ -430,7 +466,7 @@ pub fn read(dir: impl AsRef<Path>) -> Result<Loaded> {
     }
     let parameters = Array::load_safetensors(dir.join("parameters.safetensors"))
         .context("reading parameters")?;
-    for entry in &manifest.parameters {
+    for entry in manifest.parameters.iter().filter(|entry| entry.saved) {
         let array = parameters
             .get(&entry.path)
             .with_context(|| format!("the manifest lists {:?}, the file has none", entry.path))?;

@@ -594,8 +594,14 @@ impl Session {
     /// Writes the run's state and returns where it landed. `run` is the
     /// caller's own record (epoch, batch position, sampler state) as JSON;
     /// the engine writes it verbatim and never reads it.
-    fn save(ruby: &Ruby, rb_self: &Self, dir: String, run: String) -> Result<String, Error> {
-        rb_self.with_engine(ruby, |engine| engine.save(&dir, &run))
+    fn save(
+        ruby: &Ruby,
+        rb_self: &Self,
+        dir: String,
+        run: String,
+        light: bool,
+    ) -> Result<String, Error> {
+        rb_self.with_engine(ruby, |engine| engine.save_as(&dir, &run, light))
     }
 
     /// Writes one model's parameters as an HF-compatible safetensors
@@ -995,7 +1001,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     class.define_method("accumulated", method!(Session::accumulated, 0))?;
     class.define_method("discard", method!(Session::discard, 0))?;
     class.define_method("evaluate", method!(Session::evaluate, 1))?;
-    class.define_method("save", method!(Session::save, 2))?;
+    class.define_method("save", method!(Session::save, 3))?;
     class.define_method("export_model", method!(Session::export_model, 4))?;
     class.define_method("export_adapter", method!(Session::export_adapter, 2))?;
     class.define_method("restore", method!(Session::restore, 1))?;
