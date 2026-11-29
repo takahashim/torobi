@@ -10,7 +10,23 @@ between two versions people have.
 
 ## Unreleased
 
+### Added
+
+- **LoRA dropout.** `Torobi::LoRA.new(rank:, on:, dropout: 0.05)` is
+  PEFT's `lora_dropout`: the input of the low-rank path is dropped out
+  in training, a mask for each adapted linear, and not in an
+  evaluation. It defaults to 0, which adds nothing to the graph, and
+  the adapter written for PEFT now says the value it was trained with.
+  `GradCache` refuses a graph that has a dropout, since it encodes every
+  part twice and the two have to agree.
+
 ### Fixed
+
+- **The parts of an accumulated step drew the same dropout mask.** The
+  random key moves when a step is taken, not when a part is added, so a
+  batch split to fit in memory drew one mask for all of its parts. Each
+  part after the first now draws its own, from the step's key and its
+  place in it; a step of one part is as it was.
 
 - **A model held in bf16 computed in f32.** Constants the engine made
   for itself (a norm's epsilon, a scalar op's number, a rotary

@@ -105,6 +105,28 @@ class GradCacheTest < Minitest::Test
     end
   end
 
+  # Each part is encoded twice and the two must agree; a dropout makes
+  # them different passes, so a graph with one is refused up front rather
+  # than trained on a seed that belongs to another pass.
+  def test_a_graph_with_a_dropout_is_refused
+    noisy = Torobi.graph do |g|
+      x = g.input :x, [nil, 2]
+      g.output :e, g.linear(x, 2, name: "l").dropout(p: 0.1).named("e")
+    end
+    held = { params: { "m.l.weight" => { shape: [2, 2], data: [1.0, 0.0, 0.0, 1.0] },
+                       "m.l.bias" => { shape: [2], data: [0.0, 0.0] } } }
+    Torobi::Session.open(Torobi::GraphConfig.new(models: { m: noisy }, train: []),
+                         weights: held) do |session|
+      assert_predicate session, :random?
+      error = assert_raises(Torobi::ConfigError) do
+        loss_over(scores) do |loss|
+          Torobi::GradCache.new(session, loss:, tap: "m.e", into: :vectors, seed: :seed)
+        end
+      end
+      assert_match(/dropout/, error.message)
+    end
+  end
+
   def test_a_cached_step_lands_where_the_whole_batch_would
     data = rows
     direct, direct_weight = open_encoder(whole) do |s|

@@ -127,7 +127,8 @@ module Torobi
       # (docs/plan.md section 11.2).
       provenance = Provenance.of(config, dataset:, optimizer:, seed:)
       journal ||= Journal.new(provenance, io:) if io
-      session = new(native, journal:, provenance:, loss: config.loss?, observer:)
+      session = new(native, journal:, provenance:, loss: config.loss?,
+                            random: config.random?, observer:)
       # What it was opened with is the header's provenance; this marks when.
       journal&.note(step: 0, event: "opened")
       return session unless block_given?
@@ -141,8 +142,9 @@ module Torobi
       end
     end
 
-    def initialize(native, journal: nil, provenance: nil, loss: true, observer: nil)
+    def initialize(native, journal: nil, provenance: nil, loss: true, random: false, observer: nil)
       @native = native
+      @random = random
       @journal = journal
       @provenance = provenance
       @loss = loss
@@ -154,6 +156,10 @@ module Torobi
     # declares no objective has none, and everything that would move
     # something refuses rather than inventing one (`GraphConfig#loss?`).
     def loss? = @loss
+
+    # Whether a graph of this run draws randomness (a `dropout`), so that
+    # two passes over one batch differ. What a gradient cache refuses.
+    def random? = @random
 
     # What this session is recording into, if anything.
     attr_reader :journal
