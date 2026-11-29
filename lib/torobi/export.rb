@@ -145,6 +145,44 @@ module Torobi
 
     # What an adapter is multiplied by before it is added: a `LoRA`'s own
     # scale, or a number for whoever has only that.
+    # That the adapter a run declared is the one a file holds: the rank,
+    # the alpha (which is the scale), and the linears. The graph has them
+    # built in, so a file that differs would be read as the wrong function.
+    def self.check_same_adapter!(declared, saved, dir)
+      differences = []
+      unless saved.rank == declared.rank
+        differences << "rank #{saved.rank} (declared #{declared.rank})"
+      end
+      unless saved.alpha == declared.alpha
+        differences << "lora_alpha #{saved.alpha} (declared #{declared.alpha})"
+      end
+      unless saved.on.sort == declared.on.sort
+        differences << "target_modules #{saved.on.sort.inspect} " \
+                       "(declared #{declared.on.sort.inspect})"
+      end
+      return if differences.empty?
+
+      raise ConfigError,
+            "the adapter in #{dir} is not the one this run declared: #{differences.join(", ")}. " \
+            "The scale alpha / rank is part of the graph, so it would load as another function."
+    end
+
+    # That the matrices a file holds are exactly the ones a run declared.
+    def self.check_same_matrices!(declared, saved, dir)
+      missing = declared - saved
+      extra = saved - declared
+      return if missing.empty? && extra.empty?
+
+      said = []
+      unless missing.empty?
+        said << "missing from the file: #{missing.first(3).join(", ")}#{" ..." if missing.size > 3}"
+      end
+      unless extra.empty?
+        said << "not in this run: #{extra.first(3).join(", ")}#{" ..." if extra.size > 3}"
+      end
+      raise ConfigError, "the matrices in #{dir} are not this run's (#{said.join("; ")})"
+    end
+
     def self.scale_of(merge)
       return merge.scale if merge.respond_to?(:scale)
       return Float(merge) if merge.is_a?(Numeric)
