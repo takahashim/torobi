@@ -158,9 +158,9 @@ module Torobi
     # PEFT's word for what the model does ("CAUSAL_LM" for a decoder).
     # Both may be left out; PEFT then has to be told at load time.
     #
-    # What is not here is as deliberate: no dropout (`LoRA` has none), no
-    # bias (the adapter trains none), plain initialization, and the
-    # matrices' own dtype left to the file.
+    # What is not here is as deliberate: no bias (the adapter trains
+    # none), plain initialization, and the matrices' own dtype left to the
+    # file. The dropout is the adapter's own, as PEFT's `lora_dropout`.
     def self.adapter_config(adapter, base: nil, task_type: nil)
       unless adapter.is_a?(LoRA)
         raise ArgumentError, "adapter: is a Torobi::LoRA, got #{adapter.inspect}"
@@ -172,7 +172,7 @@ module Torobi
         "base_model_name_or_path" => base&.to_s,
         "r" => adapter.rank,
         "lora_alpha" => adapter.alpha,
-        "lora_dropout" => 0.0,
+        "lora_dropout" => adapter.dropout,
         "target_modules" => adapter.on.to_a,
         "bias" => "none",
         "fan_in_fan_out" => false,

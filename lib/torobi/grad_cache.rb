@@ -59,6 +59,12 @@ module Torobi
     attr_reader :parts, :rows
 
     def initialize(session, loss:, tap:, into:, seed:)
+      if session.random?
+        raise ConfigError,
+              "a gradient cache encodes each part twice and the two must agree, and a graph with " \
+              "a dropout (a LoRA with dropout:, say) draws a different mask each time"
+      end
+
       @session = session
       @loss = loss
       @tap = tap.to_s

@@ -90,6 +90,42 @@ class LoRATest < Minitest::Test
                                          optimizer: { kind: :adamw, lr: 0.05 }, &)
   end
 
+  # --- dropout ---
+
+  def dropped = Torobi::LoRA.new(rank: 2, alpha: 4, on: %w[q_proj v_proj], dropout: 0.5)
+
+  def test_no_dropout_adds_nothing_to_the_graph
+    plain = model(with: Torobi::LoRA.new(rank: 2, alpha: 4, on: %w[q_proj v_proj], dropout: 0.0))
+
+    assert_equal model.to_h, plain.to_h,
+                 "a dropout of 0 is the graph that was built before it existed"
+    refute_predicate graph_config(plain), :random?
+    assert_predicate graph_config(model(with: dropped)), :random?
+  end
+
+  def test_a_dropout_is_a_chance_below_one
+    [-0.1, 1.0, 1.5].each do |p|
+      assert_raises(Torobi::ConfigError) { Torobi::LoRA.new(rank: 2, on: "q_proj", dropout: p) }
+    end
+    assert_in_delta(0.0, Torobi::LoRA.new(rank: 2, on: "q_proj").dropout)
+  end
+
+  # Training draws masks, and an evaluation does not: the number a
+  # validation set reads is the model's rather than a sample of it. B starts
+  # at zero, so one step is taken first for the adapter to have an effect.
+  def test_evaluation_stands_dropout_aside_and_training_draws
+    graph = model(with: dropped)
+    open_adapted(graph) do |s|
+      s.step!(batch)
+      first = s.evaluate(batch)
+
+      assert_equal first, s.evaluate(batch), "an evaluation draws no mask"
+      trained = Array.new(6) { s.step!(batch) && s.loss }
+
+      assert_equal trained.size, trained.uniq.size, "a training pass draws a new mask every step"
+    end
+  end
+
   # --- what is trained ---
 
   def test_only_the_adapter_is_differentiated

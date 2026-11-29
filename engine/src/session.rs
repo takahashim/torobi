@@ -174,8 +174,13 @@ impl SessionCore {
     pub(crate) fn accumulate(&mut self, batch: &Batch) -> Result<f32> {
         self.trains()?;
         let fields = self.plan.bind(batch)?;
+        let part = self.state.part_rng()?;
+        let pass = match &part {
+            Some(rng) => self.state.pass_with(rng),
+            None => self.state.pass(),
+        };
         let (loss, grads, tapped) =
-            executor::differentiate(&self.plan, self.state.pass(), &fields, &self.taps)?;
+            executor::differentiate(&self.plan, pass, &fields, &self.taps)?;
         let tapped = Self::to_host(tapped)?;
         let loss = self.state.accumulate(&loss, &grads)?;
         self.tapped = tapped;
@@ -1264,6 +1269,30 @@ mod evaluation_tests {
             drawn.iter().any(|l| (l - 1.0).abs() > 1e-6),
             "a training pass should sample dropout: {drawn:?}"
         );
+    }
+
+    #[test]
+    fn the_parts_of_an_accumulated_step_draw_other_masks() {
+        let (config, weights) = fixtures::with_dropout(0.5);
+        let batch = fixtures::batch_x(&[1.0; 16]);
+
+        // The same batch as every part, so a difference in what each one reads is the mask.
+        let mut session = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        let parts: Vec<f32> = (0..6).map(|_| session.accumulate(&batch).unwrap()).collect();
+        let first = parts[0];
+        assert!(
+            parts.iter().any(|loss| (loss - first).abs() > 1e-6),
+            "every part drew the first one's mask: {parts:?}"
+        );
+
+        // The first part is the step's own key, as a step of one part has always drawn.
+        let mut alone = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        assert_eq!(alone.accumulate(&batch).unwrap(), first);
+
+        // And a run that is opened again draws the same parts.
+        let mut again = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        let repeated: Vec<f32> = (0..6).map(|_| again.accumulate(&batch).unwrap()).collect();
+        assert_eq!(parts, repeated);
     }
 
     #[test]
