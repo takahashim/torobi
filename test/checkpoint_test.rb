@@ -305,7 +305,9 @@ class CheckpointTest < Minitest::Test
 
     assert_equal({ "m.l.weight" => true, "m.l.bias" => false }, saved)
     continuous.each do |path, values|
-      values.each_with_index { |v, i| assert_in_delta v, final.fetch(path)[i], 1e-6, "#{path}[#{i}]" }
+      values.each_with_index do |v, i|
+        assert_in_delta v, final.fetch(path)[i], 1e-6, "#{path}[#{i}]"
+      end
     end
   end
 
