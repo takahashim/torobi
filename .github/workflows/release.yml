@@ -166,7 +166,12 @@ jobs:
           merge-multiple: true
           path: dist
       - name: Configure RubyGems credentials (OIDC trusted publishing)
-        uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          # The account that owns the gem. Needed only while the gem does not exist yet, to
+          # push it through a pending trusted publisher (the ID is on that account's
+          # Pending Trusted Publishers page). A repository variable, so it is not in the file.
+          owner: ${{ vars.RUBYGEMS_OWNER_ID }}
       - name: gem push
         run: |
           for g in dist/*.gem; do
