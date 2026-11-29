@@ -33,6 +33,10 @@ use crate::plan::{Model, Plan};
 /// adapt, as PEFT spells them and as `Torobi::LoRA` declares them.
 const LORA_A: &str = ".lora_A.weight";
 const LORA_B: &str = ".lora_B.weight";
+/// The rows an adapter trains of an embedding table or an output layer (`trainable_token_indices`
+/// in PEFT's terms). They are written into the table by whoever merges, before the model is
+/// written, and are not a tensor of the published model.
+const TOKEN_DELTA: &str = ".trainable_tokens_delta";
 
 /// Where PEFT puts a module's path when it saves an adapter: under the
 /// model it wraps.
@@ -198,7 +202,7 @@ fn published(plan: &Plan, params: &[Array], model: &Model, merge: Option<f32>) -
     let mut owned = Vec::new();
     for (i, path) in plan.paths[slice.clone()].iter().enumerate() {
         let index = slice.start + i;
-        if path.ends_with(LORA_A) || path.ends_with(LORA_B) || folded.contains(&index) {
+        if path.ends_with(LORA_A) || path.ends_with(LORA_B) || path.ends_with(TOKEN_DELTA) || folded.contains(&index) {
             continue;
         }
         let array = &params[index];

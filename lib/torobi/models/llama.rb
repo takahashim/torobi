@@ -231,6 +231,7 @@ module Torobi
       # takes is the value flowing through it.
       class Describe < Description
         def causal_lm(adapter, quantization = nil)
+          @tokens = adapter if adapter&.tokens?
           quantized quantization do
             hidden = adapting adapter do
               encoded = scope "model" do
@@ -255,12 +256,29 @@ module Torobi
         # declared one would be asking a checkpoint for something it does
         # not have.
         def head(hidden)
-          unless @config.tie_word_embeddings
-            return linear(hidden, @config.vocab_size, name: "lm_head", bias: false)
-          end
+          scores =
+            if @config.tie_word_embeddings
+              table = parameter("model.embed_tokens.weight")
+              matmul(hidden, table.transpose(axes: [1, 0]))
+            else
+              linear(hidden, @config.vocab_size, name: "lm_head", bias: false)
+            end
+          @tokens ? scores + trained_scores(hidden) : scores
+        end
 
-          table = parameter("model.embed_tokens.weight")
-          matmul(hidden, table.transpose(axes: [1, 0]))
+        # What the trained rows change in the scores: the rows of the table, read as the output
+        # layer, when the two are one table (the one parameter, read twice), and the output
+        # layer's own rows when they are not.
+        def trained_scores(hidden)
+          delta =
+            if @config.tie_word_embeddings
+              parameter("model.embed_tokens.#{LoRA.rows_name}")
+            else
+              @g.param("lm_head.#{LoRA.rows_name}", [@tokens.tokens.size, @config.hidden_size],
+                       dtype: :f32, init: { "type" => "zeros" })
+            end
+          columns = input(@build.field(:token_columns), [@config.vocab_size], dtype: :f32)
+          @tokens.token_scores(@g, hidden, columns, delta)
         end
 
         # The decoder body: ids in, hidden states out, under `model.` as
@@ -269,6 +287,10 @@ module Torobi
           ids = input(@build.field(:input_ids), [@build.rows, @build.seq], dtype: :i32)
           x = embedding(ids, vocab: @config.vocab_size, dim: @config.hidden_size,
                         name: "embed_tokens", dtype: @build.dtype)
+          if @tokens
+            x += @tokens.token_embeddings(@g, ids, dim: @config.hidden_size, name: "embed_tokens",
+                                                   dtype: @build.dtype)
+          end
           @config.num_hidden_layers.times do |i|
             x = scope "layers.#{i}" do
               layer(x)
@@ -343,9 +365,16 @@ module Torobi
       # a position should have said next is the recipe's to decide (see
       # `causal_lm`). Rows are padded on the right, which is what makes
       # the missing padding mask sound.
-      def batch(config, rows, seq:)
+      # `adapter:` is the one the graph was built with: one that trains tokens' rows also reads
+      # their columns, which are the same for every batch, here in the one place.
+      def batch(config, rows, seq:, adapter: nil)
         ids = Padding.ids(rows, seq:, pad: config.pad_token_id)
-        { input_ids: TensorData.from_a([rows.size, seq], ids, dtype: :i32) }
+        fields = { input_ids: TensorData.from_a([rows.size, seq], ids, dtype: :i32) }
+        if adapter&.tokens?
+          fields[:token_columns] =
+            TensorData.from_a([config.vocab_size], (0...config.vocab_size).map(&:to_f))
+        end
+        fields
       end
     end
   end

@@ -3929,3 +3929,23 @@ fine-tuning、`lora_dropout` の既定は 0.05)を Python なしで動かすに�
 - 確認: Rust のテスト `the_parts_of_an_accumulated_step_draw_other_masks`(修正を外すと落ちる、戻すと通る)。
   Ruby のテスト 4 つ(0 のグラフが変わらない、範囲、評価は素通しで学習は毎回別のマスク、`GradCache` の拒否)と、
   書き出した config の値。PEFT の乱数とは作り方が違うので、同じマスクにはならない。
+
+### 15.79 adapter が埋め込みの行を学習する。`LoRA.new(tokens:)`(2026-11-29)
+
+rpeft(Ruby の LoRA fine-tuning)は、base モデルを messages で学習するとき、chat template の終わりのトークン(`<|im_end|>`)の埋め込みの行も学習する
+(PEFT の `trainable_token_indices`)。LoRA だけでは、base が一度も出さなかったそのトークンを出すようにならないためで、返答が終わらなくなる。
+rpeft-torobi は、torobi にこれが無いので、その場合を断っていた(docs/rpeft-torobi.md §5.5)。
+
+- **行は「テーブルの行 + 差分」で持つ。** PEFT は行そのもの(`trainable_tokens_delta`、テーブルの行で初期化)を学習し、merge は置き換える(`index_copy`)。
+  こちらは差分を 0 で初期化して、チェックポイントから行を写さずに始められるようにした。境界(adapter の書き出しと読み込み)で変換する。
+- **グラフの中だけで作る。engine には 1 行も足していない(書き出しでの除外を除いて)。** 入力の id と行のトークンが一致するかは `relu(1 - |id - token|)`
+  (整数では一致で 1、他で 0)で作り、`reshape`、`mul`、`slice`、`add` で足す。出力側は、隠れ状態と差分の積を、そのトークンの列(`[vocab]` の連番 `token_columns`
+  との同じ式)に足す。バッチに足すのは、その連番(`Llama.batch(config, rows, seq:, adapter:)` が入れる)だけ。
+- **tied のときは同じパラメータを入力と出力で読む**(`parameter` で 2 回)。untied のときは出力層に別の差分(`lm_head.trainable_tokens_delta`)を持つ。rpeft の
+  `_token_rows` と同じ規則。
+- **確認の中心**: 差分を足したグラフの logits が、テーブルの行を直接置き換えたモデル(adapter なしで読んだもの)の logits と、tied でも untied でも 1e-5 で一致する。
+  差分 0 なら、足さないモデルと完全に同じ。学習は行とアダプタだけを動かし、テーブルは動かさない。
+- **書き出し**: `export_adapter!` は PEFT の形(`base_model.model.<module>.token_adapter.trainable_tokens_delta`、テーブルの行 + 差分)を adapter_model.safetensors に足し、
+  `adapter_config.json` に `trainable_token_indices` を書く(tied は id の列、untied は module 名 → id)。`export_model!(merge: adapter)` は、行を書き出す前にテーブルに足し、
+  書き出した後で元に戻す(run は続けられる)。モデルの safetensors に delta は入らない(engine の `export_model` が除く)。merge に数値の scale だけを渡すと断る。
+- **まだ**: adapter の読み込み(`import_adapter!`)で行を読む(`adapter-import` ブランチの後)。bf16 のテーブルへの `put`。
