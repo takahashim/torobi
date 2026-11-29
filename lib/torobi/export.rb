@@ -47,6 +47,10 @@ module Torobi
       vocab.json
       merges.txt
       spiece.model
+      added_tokens.json
+      generation_config.json
+      chat_template.jinja
+      chat_template.json
     ].freeze
 
     # Where the pooling module's own configuration lives.
@@ -302,6 +306,8 @@ module Torobi
       # source that belongs to another model is worth saying so about,
       # rather than reporting whatever else is wrong downstream of it.
       check_widths(carried, widths)
+      return if decoder? && !@pooling.given?
+
       modules = File.exist?(path("modules.json")) ? nil : modules_json
       pooling = @pooling.config(carried) if @pooling.given? || carried.nil?
       described = File.exist?(path("config_sentence_transformers.json"))
@@ -352,6 +358,18 @@ module Torobi
             "model's hidden state, so this is either the wrong pooling_dim or the " \
             "wrong `from:`. model.safetensors and anything carried are in #{@dir}; " \
             "no pooling config was written."
+    end
+
+    # Whether what was carried is a language model that continues text
+    # (`Qwen2ForCausalLM`, ...) rather than one that embeds it. Nothing about
+    # pooling is true of one, so none is written for it: a `modules.json` and a
+    # `1_Pooling/` beside a decoder's weights would have sentence-transformers
+    # load a chat model as an embedder. Asking for a pooling says otherwise.
+    def decoder?
+      config = JSON.parse(File.read(path("config.json")))
+      Array(config["architectures"]).any? { |name| name.to_s.end_with?("ForCausalLM") }
+    rescue SystemCallError, JSON::ParserError
+      false
     end
 
     # What the transformer's own config calls its hidden state, under
