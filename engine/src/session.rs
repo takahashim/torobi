@@ -312,7 +312,11 @@ impl SessionCore {
     /// (docs/plan.md section 11.2). `run` is the caller's own record
     /// (epoch, batch position, sampler state), written verbatim.
     pub(crate) fn save(&self, dir: &str, run: &str) -> Result<String> {
-        self.state.save(&self.plan, dir, run)
+        self.save_as(dir, run, false)
+    }
+
+    pub(crate) fn save_as(&self, dir: &str, run: &str, light: bool) -> Result<String> {
+        self.state.save_as(&self.plan, dir, run, light)
     }
 
     /// Writes one model's parameters as an HF-compatible fp32 safetensors
@@ -634,7 +638,11 @@ impl Session {
     /// Writes the run's state and the description it belongs to. Atomic.
     /// `run` is the caller's own record, written verbatim.
     pub fn save(&self, dir: &str, run: &str) -> Outcome<String> {
-        self.gated(|core| core.save(dir, run))
+        self.save_as(dir, run, false)
+    }
+
+    pub fn save_as(&self, dir: &str, run: &str, light: bool) -> Outcome<String> {
+        self.gated(|core| core.save_as(dir, run, light))
     }
 
     /// Writes one model's parameters as an HF-compatible fp32 safetensors

@@ -562,10 +562,18 @@ module Torobi
     # records what it is told, verbatim, and hands it back on restore.
     #
     #   s.checkpoint!("run/000200", at: { epoch: 2, batch: 1_400 })
-    def checkpoint!(dir, at: nil)
+    #
+    # `light: true` writes the trained parameters and the optimizer's state
+    # for them, and not the rest: a LoRA run's checkpoint is its adapter's
+    # few megabytes, not the model again. `restore` puts those back and
+    # leaves every other parameter as this session was opened with, so the
+    # session must be opened on the same weights; the shape and type of
+    # each left out is still checked. Whether a checkpoint is light is in
+    # its manifest (`parameters[].saved`).
+    def checkpoint!(dir, at: nil, light: false)
       record = { "provenance" => @provenance&.to_h, "position" => stringify(at) }.compact
       written = atomically do
-        path = @native.save(dir.to_s, JSON.generate(record))
+        path = @native.save(dir.to_s, JSON.generate(record), light)
         @journal&.checkpoint(path:, step: @native.step)
         Checkpoint.new(path)
       end

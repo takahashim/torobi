@@ -87,6 +87,13 @@ between two versions people have.
   the adapter written for PEFT now says the value it was trained with.
   `GradCache` refuses a graph that has a dropout, since it encodes every
   part twice and the two have to agree.
+- **`checkpoint!(dir, light: true)`.** Writes the trained parameters and
+  the optimizer's state for them, and leaves out the rest, so a LoRA
+  run's checkpoint is the adapter's few megabytes rather than the model
+  again. `restore` puts those back and keeps every other parameter as
+  the session was opened with (the shape and type of each are still
+  checked). The manifest says which were written (`parameters[].saved`);
+  a checkpoint without the field reads as a full one.
 - **A Graph DSL and an immutable `GraphConfig`.** Models and objectives
   are described once in plain Ruby, at build time, and become a frozen
   IR with a digest. Shape and dtype mistakes are reported where the

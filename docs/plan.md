@@ -3958,3 +3958,18 @@ rpeft の `merge_and_unload` は `dtype="auto"` で base の型のまま書く�
 - engine: `export::write_as(…, dtype)`(`write` は f32 でそれを呼ぶ)と、名前から型を引く `dtype_named`、Session の `export_model_as`、拡張の `export_model` が 4 引数に。
 - 検査: Rust で 3 つの型(型が読み戻した配列の dtype、値は 6.5 と 11 が 3 つの型で正確)、Ruby で書いたファイルのヘッダの dtype と、bf16 と f16 のデータの大きさが等しく f32 より小さいこと、
   3 つ以外の型を断ること。
+
+### 15.81 軽いチェックポイント(2026-11-29)
+
+rpeft-torobi の LoRA 学習では、学習するのは LoRA の行列(数 MB)だけだが、`checkpoint!` は全パラメータを書く。
+0.5B で約 1 GB、5 回の保存でディスクが溢れかけた。
+
+`checkpoint!(dir, light: true)` は学習中のパラメータとそのオプティマイザ状態だけを書く。
+manifest の `parameters[].saved` に書いたかどうかを残す(無いものは書いたとみなすので、既存のチェックポイントはそのまま読める)。
+
+`restore` は書かれなかったパラメータをセッションが開かれたときのまま残す。
+形と dtype は manifest と突き合わせる。
+値そのものは検証できないので、同じ重みでセッションを開くのは呼び手の責任とした(config の digest は重みを含まない)。
+書かなかったパラメータがこのセッションで学習対象なら拒否する(モーメントの帰る先がない)。
+
+>>>>>>> e799351 (feat(checkpoint): checkpoint! can write the trained parameters only)
