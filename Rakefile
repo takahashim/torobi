@@ -25,6 +25,29 @@ rescue MlxPrebuilt::Refused => e
   abort "torobi: #{e.message}"
 end
 
+# MLX looks for its metallib beside the binary that loaded it. engine/build.rs
+# links it into deps/, where cargo used to put test binaries; cargo 1.100 puts
+# them in a hashed directory the build script cannot name. So the binaries are
+# built first, asked where they are, and linked beside there.
+def link_metallib_beside_test_binaries
+  return unless MlxPrebuilt.metal?
+
+  require "json"
+  require "fileutils"
+  source = MlxPrebuilt.metallib(ENV.fetch("TOROBI_MLX_PREFIX"))
+  out = `cargo test -p torobi-engine --no-run --message-format=json 2>/dev/null`
+  abort "torobi: cargo could not build the engine's tests" unless $?.success?
+  out.each_line do |line|
+    next unless line.start_with?("{")
+
+    message = JSON.parse(line)
+    executable = message["executable"]
+    next unless executable && message.dig("profile", "test")
+
+    FileUtils.ln_sf(source, File.join(File.dirname(executable), "mlx.metallib"))
+  end
+end
+
 RbSys::ExtensionTask.new("torobi", GEMSPEC) do |ext|
   ext.lib_dir = "lib/torobi"
   ext.ext_dir = "ext/torobi"
@@ -127,6 +150,7 @@ end
 desc "run the engine's Rust tests"
 task :rust_test do
   with_mlx
+  link_metallib_beside_test_binaries
   sh "cargo test -p torobi-engine -- --test-threads=1"
 end
 
@@ -137,6 +161,7 @@ namespace :rust_test do
   desc "run the engine's facade tests in parallel, which is the point of the runtime"
   task :facade do
     with_mlx
+    link_metallib_beside_test_binaries
     sh "cargo test -p torobi-engine --lib session::"
   end
 end
@@ -201,6 +226,22 @@ namespace :oracle do
   desc "record what transformers answers for Qwen2.5-0.5B, for test/oracle"
   task :qwen2_forward do
     reference "Qwen/Qwen2.5-0.5B", "test/oracle/qwen2.5-0.5b.forward.json"
+  end
+
+  # The same model as mlx-lm publishes it at 4 bits (docs/qlora.md): what
+  # the file holds, by name, shape and dtype, and what mlx-lm answers for
+  # it. The second needs MLX, so a Mac or a CUDA machine.
+  desc "record what mlx-community/Qwen2.5-0.5B-Instruct-4bit holds, for test/oracle"
+  task :qwen2_4bit do
+    sh RbConfig.ruby, "tools/inventory.rb", "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+       "test/oracle/qwen2.5-0.5b-instruct-4bit.json"
+  end
+
+  desc "record what mlx-lm answers for the 4-bit Qwen2.5-0.5B-Instruct, for test/oracle"
+  task :qwen2_4bit_forward do
+    sh "uv", "run", "--with", "mlx-lm", "python", "tools/qlora_reference.py",
+       "--model", "mlx-community/Qwen2.5-0.5B-Instruct-4bit",
+       "--out", "test/oracle/qwen2.5-0.5b-instruct-4bit.forward.json"
   end
 
   # The same architecture as Qwen2 with two flags moved, which is the
