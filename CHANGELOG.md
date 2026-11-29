@@ -39,6 +39,9 @@ between two versions people have.
   (`use_rslora`, `use_dora`, trained biases or embedding rows,
   `modules_to_save`, a rank or alpha per layer, a regular expression for
   `target_modules`) is refused with the key's name, not read as one.
+- **A model can be exported as bf16 or f16.** `export_model!(dir, dtype: :bf16)` writes the weights
+  rounded once to that type, half the size of the f32 they were always written as (a 7B model: 15 GB
+  against 30). A merge is computed in f32 first. `:f32` is the default.
 
 ### Fixed
 

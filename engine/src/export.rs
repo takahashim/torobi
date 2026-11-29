@@ -43,7 +43,7 @@ const TOKEN_DELTA: &str = ".trainable_tokens_delta";
 const PEFT_PREFIX: &str = "base_model.model.";
 
 /// Writes one model's parameters to `dir` as an HF-compatible fp32
-/// safetensors checkpoint. The GraphConfig model name is stripped from
+/// safetensors checkpoint (or as bf16 or f16: [`write_as`]). The GraphConfig model name is stripped from
 /// each qualified path, so a model declared with `encoder_prefix:`
 /// keeps that prefix and the file's keys match the published layout.
 ///
@@ -56,9 +56,43 @@ const PEFT_PREFIX: &str = "base_model.model.";
 /// that names what was saved. Parameters folded away (an adapter's
 /// matrices, a packed weight's scales and biases) are not in it.
 pub fn write(plan: &Plan, params: &[Array], model: &str, dir: &str, merge: Option<f32>) -> Result<Vec<(String, String)>> {
+    write_as(plan, params, model, dir, merge, Dtype::Float32)
+}
+
+/// [`write`], with the weights stored as `dtype` (f32, bf16 or f16). A merge is computed in f32 and
+/// rounded once, to what the file holds: a checkpoint published in bf16 is read back as bf16, at
+/// half the size of the f32 it would otherwise be (7B parameters: 15 GB against 30).
+pub fn write_as(
+    plan: &Plan,
+    params: &[Array],
+    model: &str,
+    dir: &str,
+    merge: Option<f32>,
+    dtype: Dtype,
+) -> Result<Vec<(String, String)>> {
+    anyhow::ensure!(
+        matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16),
+        "a model is written as f32, bf16 or f16, not {dtype:?}"
+    );
     let model = find(plan, model)?;
-    let owned = published(plan, params, model, merge)?;
+    let mut owned = published(plan, params, model, merge)?;
+    if dtype != Dtype::Float32 {
+        for (_, _, array) in owned.iter_mut() {
+            *array = array.as_dtype(dtype)?;
+        }
+        eval(owned.iter().map(|(_, _, a)| a))?;
+    }
     save(dir, "model.safetensors", owned)
+}
+
+/// A dtype by the name Ruby gives it.
+pub fn dtype_named(name: &str) -> Result<Dtype> {
+    Ok(match name {
+        "f32" => Dtype::Float32,
+        "bf16" => Dtype::Bfloat16,
+        "f16" => Dtype::Float16,
+        other => anyhow::bail!("a model is written as f32, bf16 or f16, not {other:?}"),
+    })
 }
 
 /// Writes one model's adapter alone, as PEFT saves one: the `lora_A` and
@@ -289,6 +323,24 @@ mod tests {
         let arrays = Array::load_safetensors(out.join("model.safetensors")).unwrap();
         assert_eq!(arrays.len(), 1);
         assert_eq!(values(&arrays["l.weight"]), vec![6.5, 11.0]);
+    }
+
+    /// The same weights stored as bf16 or f16: the dtype the file says, and the numbers rounded
+    /// once. 6.5 is exact in both; 0.1 is not, and comes back as what the type holds.
+    #[test]
+    fn a_model_is_written_as_the_dtype_asked_for() {
+        let (plan, params) = open(fixtures::adapted());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, dtype, exact) in [("bf16", Dtype::Bfloat16, true), ("f16", Dtype::Float16, true), ("f32", Dtype::Float32, true)] {
+            let out = dir.path().join(name);
+            write_as(&plan, &params, "m", out.to_str().unwrap(), Some(2.0), dtype_named(name).unwrap()).unwrap();
+            let arrays = Array::load_safetensors(out.join("model.safetensors")).unwrap();
+            assert_eq!(arrays["l.weight"].dtype(), dtype, "{name}");
+            let back = arrays["l.weight"].as_dtype(Dtype::Float32).unwrap();
+            assert_eq!(values(&back), vec![6.5, 11.0], "{name}: 6.5 and 11 are exact in it ({exact})");
+        }
+        assert!(dtype_named("f64").is_err());
+        assert!(dtype_named("int8").is_err());
     }
 
     /// The adapter alone, as PEFT saves one: both matrices of every

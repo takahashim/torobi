@@ -264,6 +264,15 @@ module Torobi
 
     # What an adapter is multiplied by before it is added: a `LoRA`'s own
     # scale, or a number for whoever has only that.
+    # How a model's weights are stored: f32 (what the engine computes in), or bf16 or f16, which
+    # is half the size and what a published checkpoint usually is.
+    def self.dtype_named(dtype)
+      name = dtype.to_s
+      return name if %w[f32 bf16 f16].include?(name)
+
+      raise ConfigError, "a model is exported as :f32, :bf16 or :f16, got #{dtype.inspect}"
+    end
+
     def self.scale_of(merge)
       return merge.scale if merge.respond_to?(:scale)
       return Float(merge) if merge.is_a?(Numeric)

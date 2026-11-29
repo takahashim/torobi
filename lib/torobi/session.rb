@@ -451,7 +451,9 @@ module Torobi
     # This is not a checkpoint: no optimizer state, no RNG, no counters.
     # It is the shape a run produces for serving, and `checkpoint!` is the
     # shape it produces for itself.
-    def export_model!(dir, from: nil, model: nil, pooling: nil, pooling_dim: nil, merge: nil)
+    def export_model!(dir, from: nil, model: nil, pooling: nil, pooling_dim: nil, merge: nil,
+                      dtype: :f32)
+      dtype = Export.dtype_named(dtype)
       paths = @native.parameter_paths
       model = (model || Export.sole_model(paths)).to_s
       scale = merge && Export.scale_of(merge)
@@ -459,7 +461,7 @@ module Torobi
       atomically do
         originals = merge_token_rows(model, paths, merge)
         begin
-          written = @native.export_model(model, dir.to_s, scale)
+          written = @native.export_model(model, dir.to_s, scale, dtype)
         ensure
           # The run goes on as it was: the rows are in the file, and are not in the run twice.
           originals.each { |path, table| put(path, table) }

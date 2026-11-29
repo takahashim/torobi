@@ -3903,7 +3903,6 @@ moment が f32 なので、bf16 のパラメータは 1 回目の step で f32 �
 では平均を取れない。どのみち 1 step 目で f32 になっていた)。QLoRA の比較の run では、bf16 の
 adapter が 1 step 目から f32 で学習していたことになる。
 
-
 ### 15.78 LoRA に dropout を足した。累積の各 part は別のマスクを引く(2026-11-29)
 
 §15.50 は adapter に dropout を入れなかった。PEFT にはあるが LoRA の意味の一部ではなく、乱数を
@@ -3949,3 +3948,13 @@ rpeft-torobi は、torobi にこれが無いので、その場合を断ってい
   `adapter_config.json` に `trainable_token_indices` を書く(tied は id の列、untied は module 名 → id)。`export_model!(merge: adapter)` は、行を書き出す前にテーブルに足し、
   書き出した後で元に戻す(run は続けられる)。モデルの safetensors に delta は入らない(engine の `export_model` が除く)。merge に数値の scale だけを渡すと断る。
 - **まだ**: adapter の読み込み(`import_adapter!`)で行を読む(`adapter-import` ブランチの後)。bf16 のテーブルへの `put`。
+
+### 15.80 merge 済みのモデルを bf16 / f16 で書き出せる(2026-11-29)
+
+`export_model!` は全パラメータを f32 にして書いていた(§15.50 の merge も)。bf16 の base でも、merge 済みは f32 になり、大きさが 2 倍になる(0.5B で 2 GB、7B で 30 GB)。
+rpeft の `merge_and_unload` は `dtype="auto"` で base の型のまま書く。`export_model!(dir, dtype: :bf16)`(`:f32` が既定、`:f16` も)で、engine が型を
+変えて書く。merge は f32 で計算してから、書く型に **1 回だけ**丸める。
+
+- engine: `export::write_as(…, dtype)`(`write` は f32 でそれを呼ぶ)と、名前から型を引く `dtype_named`、Session の `export_model_as`、拡張の `export_model` が 4 引数に。
+- 検査: Rust で 3 つの型(型が読み戻した配列の dtype、値は 6.5 と 11 が 3 つの型で正確)、Ruby で書いたファイルのヘッダの dtype と、bf16 と f16 のデータの大きさが等しく f32 より小さいこと、
+  3 つ以外の型を断ること。
