@@ -427,7 +427,10 @@ task_type: :CAUSAL_LM)
     assert_in_delta(16.0, config["lora_alpha"])
     assert_equal %w[q_proj v_proj], config["target_modules"]
     assert_equal "CAUSAL_LM", config["task_type"]
-    assert_in_delta(0.0, config["lora_dropout"], 0.001, "a Torobi::LoRA has no dropout")
+    assert_in_delta(0.0, config["lora_dropout"], 0.001, "no dropout unless one is asked for")
+    asked = Torobi::Export.adapter_config(Torobi::LoRA.new(rank: 4, on: "q_proj", dropout: 0.05))
+
+    assert_in_delta(0.05, asked["lora_dropout"], 1e-9, "PEFT's lora_dropout is the adapter's own")
     assert_equal "none", config["bias"]
     assert_nil Torobi::Export.adapter_config(adapter)["base_model_name_or_path"]
   end

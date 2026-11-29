@@ -10,17 +10,13 @@ between two versions people have.
 
 ## Unreleased
 
-### Changed
-
-- **A merged decoder keeps what its source says about stopping and chat.**
-  `export_model!(from:)` now carries `generation_config.json` (which
-  tokens end a reply), `chat_template.jinja` / `chat_template.json` and
-  `added_tokens.json` beside the weights, and writes no
-  sentence-transformers description (`modules.json`, `1_Pooling/`) for a
-  source whose architecture is a `...ForCausalLM`, since nothing about
-  pooling is true of one. Asking for a pooling still writes it.
-
 ### Fixed
+
+- **The parts of an accumulated step drew the same dropout mask.** The
+  random key moves when a step is taken, not when a part is added, so a
+  batch split to fit in memory drew one mask for all of its parts. Each
+  part after the first now draws its own, from the step's key and its
+  place in it; a step of one part is as it was.
 
 - **A model held in bf16 computed in f32.** Constants the engine made
   for itself (a norm's epsilon, a scalar op's number, a rotary
@@ -36,6 +32,13 @@ between two versions people have.
 
 ### Changed
 
+- **A merged decoder keeps what its source says about stopping and chat.**
+  `export_model!(from:)` now carries `generation_config.json` (which
+  tokens end a reply), `chat_template.jinja` / `chat_template.json` and
+  `added_tokens.json` beside the weights, and writes no
+  sentence-transformers description (`modules.json`, `1_Pooling/`) for a
+  source whose architecture is a `...ForCausalLM`, since nothing about
+  pooling is true of one. Asking for a pooling still writes it.
 - **A LoRA's matrices are f32 on a bf16 model.** They are the only
   parameters that train, and bf16 rounds away an Adam step on most of
   their entries. The adapter's arithmetic is done in f32 and its result
@@ -44,6 +47,13 @@ between two versions people have.
 
 ### Added
 
+- **LoRA dropout.** `Torobi::LoRA.new(rank:, on:, dropout: 0.05)` is
+  PEFT's `lora_dropout`: the input of the low-rank path is dropped out
+  in training, a mask for each adapted linear, and not in an
+  evaluation. It defaults to 0, which adds nothing to the graph, and
+  the adapter written for PEFT now says the value it was trained with.
+  `GradCache` refuses a graph that has a dropout, since it encodes every
+  part twice and the two have to agree.
 - **A Graph DSL and an immutable `GraphConfig`.** Models and objectives
   are described once in plain Ruby, at build time, and become a frozen
   IR with a digest. Shape and dtype mistakes are reported where the

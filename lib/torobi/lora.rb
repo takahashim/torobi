@@ -26,15 +26,18 @@ module Torobi
   # part of the path a model's author and its adapter agree about: the
   # layer number is the model's business.
   #
-  # There is no dropout on the adapter here. PEFT has one; it is a
-  # regularizer rather than part of what LoRA means, and a graph that
-  # draws randomness cannot be back-propagated twice, which is what a
-  # gradient cache does (`Torobi::GradCache`).
-  LoRA = Data.define(:rank, :alpha, :on) do
+  # `dropout:` is PEFT's `lora_dropout`: the input of the low-rank path is
+  # dropped out before `A` reads it, in training and not otherwise, each
+  # adapted linear drawing its own mask. It is 0 by default, and then adds
+  # nothing to the graph, so what was built before is the same graph
+  # (and has the same digest). A graph that draws randomness cannot be
+  # back-propagated twice, which is what a gradient cache does, so
+  # `Torobi::GradCache` refuses one.
+  LoRA = Data.define(:rank, :alpha, :on, :dropout) do
     # The two halves of the product, as a checkpoint spells them.
     SUFFIXES = %w[lora_A.weight lora_B.weight].freeze
 
-    def initialize(rank:, on:, alpha: nil)
+    def initialize(rank:, on:, alpha: nil, dropout: 0.0)
       rank = Integer(rank)
       raise ConfigError, "a LoRA rank must be positive, got #{rank}" unless rank.positive?
 
@@ -43,7 +46,12 @@ module Torobi
 
       # alpha defaults to the rank, which is a scale of one: what the
       # rank changes is then capacity rather than step size.
-      super(rank:, alpha: Float(alpha || rank), on: on.freeze)
+      dropout = Float(dropout)
+      unless dropout >= 0.0 && dropout < 1.0
+        raise ConfigError, "a LoRA dropout is a chance in 0...1, got #{dropout}"
+      end
+
+      super(rank:, alpha: Float(alpha || rank), on: on.freeze, dropout:)
     end
 
     # What the low-rank product is multiplied by before it is added.
@@ -90,7 +98,9 @@ module Torobi
       a_path, b_path = paths(name)
       a = g.param(a_path, [rank, d_in], dtype: :f32, init: { "type" => "kaiming_uniform" })
       b = g.param(b_path, [d_out, rank], dtype: :f32, init: { "type" => "zeros" })
-      down = g.matmul(g.cast(x, :f32), a.transpose(axes: [1, 0]))
+      wide = g.cast(x, :f32)
+      wide = wide.dropout(p: dropout) if dropout.positive?
+      down = g.matmul(wide, a.transpose(axes: [1, 0]))
       g.cast(g.matmul(down, b.transpose(axes: [1, 0])) * scale, x.dtype)
     end
 

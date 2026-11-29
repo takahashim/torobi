@@ -3902,3 +3902,30 @@ moment が f32 なので、bf16 のパラメータは 1 回目の step で f32 �
 更新は f32 で計算してパラメータの dtype に戻し、moment は最初から f32 で持つ(bf16 の 8 bit
 では平均を取れない。どのみち 1 step 目で f32 になっていた)。QLoRA の比較の run では、bf16 の
 adapter が 1 step 目から f32 で学習していたことになる。
+
+
+### 15.78 LoRA に dropout を足した。累積の各 part は別のマスクを引く(2026-11-29)
+
+§15.50 は adapter に dropout を入れなかった。PEFT にはあるが LoRA の意味の一部ではなく、乱数を
+引くグラフは 2 度 back-propagate できない(`GradCache`)ためだった。rpeft(Ruby の LoRA
+fine-tuning、`lora_dropout` の既定は 0.05)を Python なしで動かすには、その値を無視するか断るかを
+決めずに済ませたい。`Torobi::LoRA.new(dropout:)` を足した。既定は 0 で、0 のときはグラフに何も
+足さない(digest も変わらない)。
+
+- adapter の入力を f32 に広げた後、`A` に読ませる前に `dropout` を掛ける(PEFT の
+  `lora_B(lora_A(dropout(x)))`)。f32 で掛けるので bf16 のモデルや QLoRA でも §15.77 の dtype の検査に触れない。
+  adapter された linear ごとに別のマスク。評価と推論は乱数を渡さないので素通し(これは前からの engine の性質)。
+- `Export.adapter_config` の `lora_dropout` が実際の値になった(以前は 0.0 固定)。
+- **`GradCache` は dropout のあるグラフを断る。** 各 part を 2 度エンコードして 2 度が一致するのが前提なので、
+  コメントに書いてあるだけだった条件をコードにした(`GraphConfig#random?`、`Session#random?`)。
+  LoRA に dropout を付けると破るのが簡単になるので。
+- **既存の問題を 1 つ直した**: 勾配の累積(`accumulate`)の各 part は、その step の乱数をそのまま使っていた。
+  乱数は step を進めるときにしか進まないので、1 つの batch を 4 つに分けると 4 つとも同じマスクを引いた
+  (形が同じならビット単位で同じ)。dropout を使う人がいなかったので表に出ていなかった。2 つ目以降の part は
+  step の鍵と何個目かから別の鍵を作る(`mlxc::random::part`、`State::part_rng`)。1 つ目は step の鍵のままなので、
+  1 part の step は以前と同じで、再開した run が通しの run と同じマスクを引く性質も保たれる。PEFT / HF Trainer は
+  part ごとに別のマスクを引く。16 GB の Mac で rpeft の既定(batch 4、max_length 512)を回すと累積が要るはずで、
+  まさにこの使い方になる。
+- 確認: Rust のテスト `the_parts_of_an_accumulated_step_draw_other_masks`(修正を外すと落ちる、戻すと通る)。
+  Ruby のテスト 4 つ(0 のグラフが変わらない、範囲、評価は素通しで学習は毎回別のマスク、`GradCache` の拒否)と、
+  書き出した config の値。PEFT の乱数とは作り方が違うので、同じマスクにはならない。

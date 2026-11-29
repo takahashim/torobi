@@ -169,6 +169,25 @@ impl TrainState {
         }
     }
 
+    /// What a pass reads, with `rng` in place of the step's own: the key of a part that is
+    /// not the first of an accumulated step (`Self::part_rng`).
+    pub fn pass_with<'a>(&'a self, rng: &'a Array) -> Pass<'a> {
+        Pass { params: &self.params, argnums: &self.argnums, rng }
+    }
+
+    /// The key the next part to be accumulated draws with: the step's own for the first, so
+    /// that a step of one part is what it always was, and another for each after it. Without
+    /// that, every part of a batch split to fit in memory would draw the same dropout masks,
+    /// which is a regularizer a fraction as strong as the one asked for. A function of the
+    /// step's key and how many parts are waiting, so a resumed run draws what a continuous
+    /// one would.
+    pub fn part_rng(&self) -> Result<Option<Array>> {
+        match self.accumulated() {
+            0 => Ok(None),
+            n => Ok(Some(crate::mlxc::random::part(&self.rng, n as i32)?)),
+        }
+    }
+
     /// Which parameters autodiff differentiates now, as positions.
     /// Every parameter, in `Plan::paths` order.
     pub fn params(&self) -> &[Array] {

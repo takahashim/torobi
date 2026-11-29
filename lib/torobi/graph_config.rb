@@ -116,6 +116,14 @@ module Torobi
       Digest::SHA256.hexdigest(canonical_json)
     end
 
+    # Whether any graph of it draws randomness (a `dropout`). Two passes over
+    # the same batch then differ, which a gradient cache cannot have
+    # (`Torobi::GradCache`).
+    def random?
+      graphs = [*models.values, objective].compact
+      graphs.any? { |graph| graph.nodes.any? { |node| node.op.to_s == "dropout" } }
+    end
+
     # Whether this config has a loss: something to train on, to evaluate,
     # or to differentiate.
     #
