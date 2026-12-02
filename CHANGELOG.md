@@ -4,6 +4,8 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-02
+
 - A parameter declared `kaiming_uniform` (a LoRA's A, a `linear` that no
   file holds) is drawn within 1 / sqrt(fan_in), as PyTorch's `Linear`,
   PEFT and mlx-lm draw it, not sqrt(6 / fan_in). A LoRA A 2.45 times as
