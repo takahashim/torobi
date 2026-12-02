@@ -152,8 +152,8 @@ class ImportTest < Minitest::Test
       head = s.fetch("m.head.weight").to_a
 
       refute(head.all?(&:zero?), "the head was drawn, not left empty")
-      # kaiming_uniform on a [1, DIM] weight: bound is sqrt(6 / DIM).
-      bound = Math.sqrt(6.0 / DIM)
+      # kaiming_uniform on a [1, DIM] weight: bound is 1 / sqrt(DIM).
+      bound = 1 / Math.sqrt(DIM)
 
       assert(head.all? { |v| v.abs <= bound }, "#{head.inspect} is outside +-#{bound}")
       s.step!(batch)

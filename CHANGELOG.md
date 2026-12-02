@@ -4,6 +4,15 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- A parameter declared `kaiming_uniform` (a LoRA's A, a `linear` that no
+  file holds) is drawn within 1 / sqrt(fan_in), as PyTorch's `Linear`,
+  PEFT and mlx-lm draw it, not sqrt(6 / fan_in). A LoRA A 2.45 times as
+  wide made the adapter's update B A as much larger, much as a learning
+  rate 2.45 times as high would: Qwen2.5-0.5B's LoRA run with PEFT's
+  defaults ended at a mean loss of 1.107 here against PEFT's 1.385, and at
+  1.116 on PEFT with its A drawn as wide. A checkpoint taken before this
+  resumes as before (its A is in the file), but a new run starts elsewhere.
+
 ## 0.1.0 - 2026-11-30
 
 The first release: a training framework for Ruby that describes a model

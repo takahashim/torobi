@@ -106,7 +106,9 @@ module Torobi
     # narrowed back to `x`'s dtype on the way out, so the layers around
     # it are as they were. They are the only parameters that train, and
     # bf16 holds a value to about 0.4%: an Adam step of 1e-4 on an entry
-    # of A near 0.08 is a change of 0.1%, which rounds away. mlx-lm makes
+    # of A near 0.02 (A starts within 1 / sqrt(d_in), 0.033 for 896) is
+    # a change of 0.5%, which bf16 rounds to a whole step of its own or
+    # away. mlx-lm makes
     # the same choice (`tuner/lora.py`: its matrices are made in MLX's
     # default f32 and the result is `astype(x.dtype)`). On an f32 model
     # neither cast is a node, and nothing changes.
