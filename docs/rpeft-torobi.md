@@ -246,20 +246,39 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
 
 ## 13. 決まったこと / リスク
 
-**決まったこと**(2026-11-29)
+**決まったこと**(2026-11-29、2026-12-03 に更新)
 
 1. gem は **`takahashim/rpeft-torobi`、MIT**(torobi と同じ)。
-2. opokay の配布は、**どちらでもよい**。第 1 段は `OPOKAY_BIN` / PATH に頼り、platform gem は第 2 段以降に考える。
-3. rpeft 本体への提案(§9)は、**別途進める**。
-4. **`pycall` の gem への依存は可。ただし Python は要らないこと**(§9 の確認のとおり、今の rpeft で満たせる)。
+2. **依存はすべて RubyGems から取る**(2026-12-02)。opokay は platform gem で、arm64-darwin と x86_64-linux-gnu の gem が `opokay` のバイナリを持つ
+   (`Opokay::Worker.bin` が見つける。別のバイナリは `OPOKAY_BIN` で指す)。torobi の arm64-darwin の gem はコンパイル済みの拡張を持つ。
+   `bundle install` だけで動き、チェックアウトのビルドも PATH の設定も要らない。
+3. **依存の下限は、Python の backend と同じに学習し生成する版にする**: rpeft 0.5、torobi 0.1.1、opokay 0.1.2。
+   それぞれ、rpeft の Python の backend と比べて見つけた違いを直した版である(付録の 2026-12-02 の比較を参照)。
+   - torobi 0.1.1: LoRA の A を PEFT と同じ 1 / sqrt(fan_in) の範囲で初期化する。0.1.0 は sqrt(6 / fan_in) で、範囲が 2.45 倍あった。
+   - opokay 0.1.1: Qwen2 の文を `tokenizer.json` の正規表現で分ける(0.1.0 は Qwen3.5 の正規表現を使い、タイ語や記号つきのアラビア語のトークン列が HF と違った)。Qwen2 の GGUF も読む。
+   - opokay 0.1.2: `prompt` の続きを、生成したまま返す(0.1.1 はチャットの返答と同じく前後の空白を削っていた)。
+4. **Python の backend との互換の目標は、loss の推移と出力の傾向がそろうこと**。乱数(A の初期値、並べ替えの順、dropout のマスク)は
+   PyTorch と MLX で一致しないので、同じ seed でも同じ値にはならない。厳密な一致は求めない。
+5. **GGUF の書き出しの既定は Q8_0 のまま**(rpeft の既定を受け継ぐ)。merge 済みのモデルと同じ出力が要るときは `quantize: :bf16` か `:f16` にする。
+6. rpeft 本体への提案(§9)は、**別途進める**。提案の中身は rpeft-torobi の `docs/rpeft-changes.md` にまとめた。
+7. **`pycall` の gem への依存は可。ただし Python は要らないこと**(§9 の確認のとおり、今の rpeft で満たせる)。
 
 **リスク**
 
 - **`pycall` の gem の install**: Python は要らないが、**C コンパイラと Ruby のヘッダ**は要る(ネイティブ拡張の gem の常)。Mac では確かめた。**Linux は未確認**。
-- **学習の速さ**: MLX の LoRA は mlx-lm で実績があるが、rpeft の既定(batch 4 × 512)での速さと peak は**未測定**。
-- **メモリ**: 16 GB の Mac で既定の設定が載るか。累積で逃げるが、遅くなる。
-- **merge 済みが f32**(§6)。
-- **Qwen2.5-Coder-0.5B 自体は動かしていない**。同じ `Qwen2ForCausalLM` だが、語彙とテンプレートは確かめていない(最初の実物の検査をこれにする)。
+- **学習は Mac だけ**: torobi は MLX の上で動くので、学習と merge は Apple Silicon に限られる。opokay の Linux の gem があっても、Linux で動くのは生成と GGUF の書き出しまで。
+- **Python の backend との比較は CI に無い**: torobi の初期化、opokay のトークナイザ、空白の削り方の違いは、どれも同じ run を Python の backend と並べて初めて分かった。
+  rpeft-torobi の `rake parity` が、乱数をそろえた同じ run(PEFT が引いた初期の adapter、同じ順序、dropout なし)を両方で流し、
+  データのトークン列、ステップごとの loss と学習率、学習後の adapter、torobi が引く A の幅を比べる。Qwen2.5-0.5B の 30 ステップで loss が小数第 4 位まで一致し、
+  torobi 0.1.0 と opokay 0.1.0 ではそれぞれの違いで落ちる。ただし Python と実物のモデルが要るので手元でしか動かず、torobi か opokay を上げるたびに流す必要がある。
+- **greedy の出力は僅差の位置で分かれる**: 学習した adapter が Python と少しでも違うと、確率がほぼ五分五分の位置で選ぶトークンが入れ替わる
+  (2026-12-02 の比較では、`)\n` と `)` が 0.48 / 0.46 の位置で分かれ、Python は 2 行、rpeft-torobi は 1 行で止まった)。
+  生成の計算も opokay は bf16、Python の MPS は f32 なので、base モデルでも途中から分かれることがある。どちらも不具合ではないが、利用者には違いとして見える。
+- **Q8_0 の GGUF は merge 済みのモデルと出力が分かれうる**: 量子化の誤差で、僅差の位置の順位が入れ替わる。bf16 の GGUF なら merge 済みのモデルとトークン列も greedy の出力も一致した。
+- **学習の速さとメモリは 0.5B でしか測っていない**: Qwen2.5-0.5B、rpeft の既定(batch 4 × 512)で 30 ステップが 16 秒(Python の backend の MPS は 21 秒)、デバイスのピークは 3.7 GiB。
+  1B を超えるモデルと、16 GB の Mac で既定の設定が載るかは**未測定**。
+- **merge の時間がばらつく**: 同じ adapter の merge が 2.5 秒から 12 秒まで揺れた。約 1 GB を読んで約 1 GB を書くので、ディスクとページキャッシュの状態に左右されると見ているが、どの段で時間を使っているかは測っていない。
+- **Qwen2.5-Coder-0.5B 自体は動かしていない**。同じ `Qwen2ForCausalLM` だが、語彙とテンプレートは確かめていない。
 - **rpeft の更新**: rpeft は 0.5.0 で、backend の契約はまだ動く可能性がある。契約の検査(§10)で気づく。
 
 ## 付録: 今回確かめたこと(2026-11-29、Apple M2)
@@ -279,4 +298,8 @@ rpeft の `Model#export_gguf` は backend を通らず、llama.cpp の `convert_
   `chat_template: false` でチャットテンプレートが無い。rpeft の CLI も通る(`rpeft-torobi doctor` は `Python: not used`、`lora train`、`lora merge`、`export gguf`)。
   差し替えたのは `GGUF.export` の 4 か所だけで、rpeft の検査(アダプタを断る、出力が既存なら断る)、staging、検証、hard link での公開はそのまま。
   K-quant(`q4_k_m` など)は bf16 を `opokay convert` で書いて `llama-quantize` に渡す形だが、**`llama-quantize` が手元に無く、実物では未確認**(引数の組み立てはテストで確認)。
-
+- **Python の backend と比べた(2026-12-02)**: 同じ Mac で、rpeft 0.5.0 の Python の backend(torch 2.15、transformers 5.25、peft 0.22、MPS)と rpeft-torobi に、
+  同じ手順(base の生成、`ruby_answers.jsonl` で学習、adapter の生成、merge、merge 済みの生成。プロンプト 3 つ、greedy)を流した。
+  最初は loss の平均が 1.385(Python)と 1.107 で大きく違った。原因は torobi の LoRA の A の初期化の範囲で、PEFT の 2.45 倍あった。
+  PEFT で A だけを 2.45 倍にすると 1.116 になり、rpeft-torobi の曲線とほぼ重なる。torobi 0.1.1 で直した後は 1.368 で、記録する学習率も Python と同じ値になった。
+  残る違いは、僅差の位置での greedy の分かれ(§13)と、base の生成が途中から分かれる 1 つ(bf16 と f32)だけ。所要時間は全体で 117 秒と 34 秒、merge は 7 秒と 1〜12 秒。
