@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "torobi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "magnus",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "torobi-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "bindgen",

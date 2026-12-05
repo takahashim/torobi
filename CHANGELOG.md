@@ -4,6 +4,8 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-05
+
 - The safetensors format is read and written in one place,
   `Torobi::ModelFiles::Safetensors` (`read_header`, `parse_header`,
   `read`, `write`), in the pure-Ruby half of the library. The header
