@@ -4,6 +4,15 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- The safetensors format is read and written in one place,
+  `Torobi::ModelFiles::Safetensors` (`read_header`, `parse_header`,
+  `read`, `write`), in the pure-Ruby half of the library. The header
+  readings that stood in `AdapterFile`, `Export`, `Quantization` and
+  tools/inventory.rb, and the writer in `Export`, go through it now.
+  What each caller does with a tensor is unchanged: an adapter still
+  widens F16 and BF16 to F32 and refuses the rest, an adapter the engine
+  wrote is still F32 only, and no behaviour is intended to change.
+
 ## 0.1.1 - 2026-12-02
 
 - A parameter declared `kaiming_uniform` (a LoRA's A, a `linear` that no

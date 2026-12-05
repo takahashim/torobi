@@ -110,14 +110,8 @@ module Torobi
     # an adapter's matrices are f32 in a run, and a file in f16 or bf16 is
     # widened on the way in.
     def self.read_safetensors(path)
-      File.open(path, "rb") do |io|
-        header = JSON.parse(io.read(io.read(8).unpack1("Q<")))
-        base = io.pos
-        header.except("__metadata__").to_h do |name, entry|
-          from, to = entry.fetch("data_offsets")
-          io.seek(base + from)
-          [name, decode(name, entry.fetch("dtype"), entry.fetch("shape"), io.read(to - from))]
-        end
+      ModelFiles::Safetensors.read(path).to_h do |name, (dtype, shape, bytes)|
+        [name, decode(name, dtype, shape, bytes)]
       end
     end
 

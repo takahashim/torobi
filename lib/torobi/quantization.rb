@@ -88,9 +88,7 @@ module Torobi
     # and the header at the front of its `model.safetensors`.
     def self.from_directory(dir)
       raw = JSON.parse(File.read(File.join(dir, "config.json")))
-      header = File.open(File.join(dir, "model.safetensors"), "rb") do |f|
-        JSON.parse(f.read(f.read(8).unpack1("Q<")))
-      end
+      header = ModelFiles::Safetensors.read_header(File.join(dir, "model.safetensors"))
       from_header(raw, header)
     end
 
