@@ -70,7 +70,8 @@ def from_hub(repo)
   config, revision = fetch("#{base}/config.json", "0-1048575")
   length, = fetch("#{base}/model.safetensors", "0-7")
   header, = fetch("#{base}/model.safetensors", "8-#{7 + length.unpack1("Q<")}")
-  [JSON.parse(config), JSON.parse(header), repo, revision]
+  header = Torobi::ModelFiles::Safetensors.parse_header(length + header)
+  [JSON.parse(config), header, repo, revision]
 end
 
 def from_directory(dir)
@@ -78,9 +79,7 @@ def from_directory(dir)
     path = File.join(dir, name)
     abort "no #{name} in #{dir}: this cannot be generated here" unless File.exist?(path)
   end
-  header = File.open(File.join(dir, "model.safetensors"), "rb") do |f|
-    JSON.parse(f.read(f.read(8).unpack1("Q<")))
-  end
+  header = Torobi::ModelFiles::Safetensors.read_header(File.join(dir, "model.safetensors"))
   # The Hub cache spells a repo "models--owner--name"; say it the way a
   # person would.
   [JSON.parse(File.read(File.join(dir, "config.json"))), header,

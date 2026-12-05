@@ -193,35 +193,24 @@ module Torobi
     # Float32 tensors only, which is what the engine writes and what is written back:
     # `{ name => [shape, bytes] }`.
     def self.read_safetensors(path)
-      File.open(path, "rb") do |io|
-        header = JSON.parse(io.read(io.read(8).unpack1("Q<")))
-        base = io.pos
-        header.except("__metadata__").to_h do |name, entry|
-          unless entry["dtype"] == "F32"
-            raise ConfigError,
-                  "#{path}: #{name} is #{entry["dtype"]}; an adapter the engine writes is F32"
-          end
-
-          from, to = entry["data_offsets"]
-          io.seek(base + from)
-          [name, [entry["shape"], io.read(to - from)]]
+      ModelFiles::Safetensors.read(path).to_h do |name, (dtype, shape, bytes)|
+        unless dtype == "F32"
+          raise ConfigError,
+                "#{path}: #{name} is #{dtype}; an adapter the engine writes is F32"
         end
+
+        [name, [shape, bytes]]
       end
     end
 
+    # (as PEFT writes it: the format named in the metadata, which
+    # `safetensors` loaders for PyTorch read)
     def self.write_safetensors(path, tensors)
-      offset = 0
-      header = tensors.to_h do |name, (shape, bytes)|
-        entry = { "dtype" => "F32", "shape" => shape,
-                  "data_offsets" => [offset, offset + bytes.bytesize] }
-        offset += bytes.bytesize
-        [name, entry]
-      end
-      # (as PEFT writes it: the format named, which `safetensors` loaders for PyTorch read)
-      header = { "__metadata__" => { "format" => "pt" } }.merge(header)
-      json = JSON.generate(header)
-      json += " " * ((8 - (json.bytesize % 8)) % 8)
-      File.binwrite(path, [json.bytesize].pack("Q<") + json + tensors.values.map(&:last).join)
+      ModelFiles::Safetensors.write(
+        path,
+        tensors.transform_values { |(shape, bytes)| ["F32", shape, bytes] },
+        metadata: { "format" => "pt" }
+      )
     end
 
     # That the adapter a run declared is the one a file holds: the rank,
@@ -493,9 +482,7 @@ module Torobi
     # dimensions.
     #
     # Enough to answer one question: is the pooled vector's width a width
-    # this model actually has? Reading the header is all it takes, and the
-    # header is the first thing in the file: eight bytes of length, then
-    # that many bytes of JSON.
+    # this model actually has? Reading the header is all it takes.
     #
     # A file that cannot be read raises rather than answering "no widths".
     # The engine reads an export back before returning (docs/plan.md
@@ -503,12 +490,10 @@ module Torobi
     # answer means every tensor is a scalar, which is a fact about the
     # model rather than a failure to look.
     def widths
-      header = File.open(path(WEIGHTS), "rb") do |io|
-        JSON.parse(io.read(io.read(8).unpack1("Q<")))
-      end
-      header.except("__metadata__")
-            .values.filter_map { |entry| Array(entry["shape"]).last }
-            .to_set
+      ModelFiles::Safetensors.read_header(path(WEIGHTS))
+                             .except("__metadata__")
+                             .values.filter_map { |entry| Array(entry["shape"]).last }
+                             .to_set
     end
 
     # The two modules a plain encoder is: the transformer, and the pooling

@@ -2,6 +2,7 @@
 
 require_relative "torobi/version"
 require_relative "torobi/errors"
+require_relative "torobi/model_files"
 require_relative "torobi/freeze"
 require_relative "torobi/ir"
 require_relative "torobi/graph_config"
