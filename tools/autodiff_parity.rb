@@ -98,7 +98,11 @@ def llama(options)
       g.output :loss, g.sum(at * kept) / g.sum(kept)
     end
   )
-  rows = options[:tokens] ? JSON.parse(File.read(options[:tokens])) : rows(config.vocab_size, seq, options[:rows])
+  rows = if options[:tokens]
+           JSON.parse(File.read(options[:tokens]))
+         else
+           rows(config.vocab_size, seq, options[:rows])
+         end
   batch = Torobi::Models::Llama.batch(config, rows, seq:)
   # Next-token targets, and a mask that keeps the positions that have one.
   ids = batch[:input_ids].to_a.each_slice(seq).to_a
