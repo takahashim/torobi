@@ -25,12 +25,34 @@ rescue MlxPrebuilt::Refused => e
   abort "torobi: #{e.message}"
 end
 
+# Which backend the engine computes with (docs/wgpu.md 3.3): what
+# ext/torobi/extconf.rb decides from TOROBI_BACKEND, decided the same way
+# here so the engine's own cargo builds match the extension's. The MLX
+# build fetches its prefix; the wgpu build needs nothing fetched.
+def backend
+  ENV.fetch("TOROBI_BACKEND") do
+    RUBY_PLATFORM.include?("darwin") || ENV.key?("TOROBI_MLX_PREFIX") ? "mlx" : "wgpu"
+  end
+end
+
+# The cargo flags that select `backend`, after preparing what it needs.
+def cargo_backend_flags
+  if backend == "mlx"
+    with_mlx
+    link_metallib_beside_test_binaries
+    []
+  else
+    %w[--no-default-features --features wgpu]
+  end
+end
+
 # MLX looks for its metallib beside the binary that loaded it. engine/build.rs
 # links it into deps/, where cargo used to put test binaries; cargo 1.100 puts
 # them in a hashed directory the build script cannot name. So the binaries are
 # built first, asked where they are, and linked beside there.
 def link_metallib_beside_test_binaries
   return unless MlxPrebuilt.metal?
+  return if backend != "mlx"
 
   require "json"
   require "fileutils"
@@ -70,10 +92,10 @@ task :metallib do
 end
 
 # The platform gem: the extension already built, one per Ruby ABI under
-# `lib/torobi/<abi>/`, and on Linux the JIT headers MLX's CUDA backend
-# needs at run time. No `extensions`, so installing compiles nothing and a
-# Rust toolchain is not required (docs/plan.md section 11.5,
-# notes/plan-linux-platform-gem.md).
+# `lib/torobi/<abi>/`: MLX on a Mac, wgpu on Linux (docs/wgpu.md Phase 6;
+# an MLX CUDA build adds the JIT headers it needs at run time). No
+# `extensions`, so installing compiles nothing and a Rust toolchain is not
+# required (docs/plan.md section 11.5).
 #
 # Locally this stages the one ABI this machine's Ruby built. The release
 # workflow builds each ABI on its own runner and runs the same assembly
@@ -115,7 +137,9 @@ end
 # than being fetched. macOS has no equivalent: its kernels are one file,
 # `mlx.metallib`, which is fetched on first use.
 def stage_runtime_headers
-  return if MlxPrebuilt.metal?
+  # Only an MLX CUDA build has any; the Linux gem is wgpu (docs/wgpu.md
+  # Phase 6) and the Metal kernels are one file fetched on first use.
+  return if backend != "mlx" || MlxPrebuilt.metal?
 
   prefix = with_mlx
   require "fileutils"
@@ -149,9 +173,7 @@ end
 # and `rust_test:facade` below is what shows the facade actually works.
 desc "run the engine's Rust tests"
 task :rust_test do
-  with_mlx
-  link_metallib_beside_test_binaries
-  sh "cargo test -p torobi-engine -- --test-threads=1"
+  sh "cargo", "test", "-p", "torobi-engine", *cargo_backend_flags, "--", "--test-threads=1"
 end
 
 namespace :rust_test do
@@ -160,9 +182,7 @@ namespace :rust_test do
   # parallelism; before the runtime moved into the engine, this crashed.
   desc "run the engine's facade tests in parallel, which is the point of the runtime"
   task :facade do
-    with_mlx
-    link_metallib_beside_test_binaries
-    sh "cargo test -p torobi-engine --lib session::"
+    sh "cargo", "test", "-p", "torobi-engine", *cargo_backend_flags, "--lib", "session::"
   end
 end
 
@@ -479,8 +499,7 @@ end
 namespace :engine do
   desc "run the engine's command line against a closed-form oracle"
   task :check do
-    with_mlx
-    sh "cargo build -q -p torobi-engine --bin torobi-engine"
+    sh "cargo", "build", "-q", "-p", "torobi-engine", *cargo_backend_flags, "--bin", "torobi-engine"
     sh RbConfig.ruby, "engine/check/generate.rb"
     sh RbConfig.ruby, "engine/check/verify.rb"
   end

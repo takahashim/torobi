@@ -24,9 +24,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::mlxc::quantized::dequantize;
-use crate::mlxc::transforms::eval;
-use crate::mlxc::{Array, Dtype};
+use crate::backend::{Backend, Dtype, Ops, Value};
 use crate::plan::{Model, Plan};
 
 /// What an adapter's two matrices are called beside the weight they
@@ -55,16 +53,24 @@ const PEFT_PREFIX: &str = "base_model.model.";
 /// Returns the (old, new) path pairs so the caller can write metadata
 /// that names what was saved. Parameters folded away (an adapter's
 /// matrices, a packed weight's scales and biases) are not in it.
-pub fn write(plan: &Plan, params: &[Array], model: &str, dir: &str, merge: Option<f32>) -> Result<Vec<(String, String)>> {
-    write_as(plan, params, model, dir, merge, Dtype::Float32)
+pub fn write<B: Backend>(
+    b: &B,
+    plan: &Plan,
+    params: &[B::Value],
+    model: &str,
+    dir: &str,
+    merge: Option<f32>,
+) -> Result<Vec<(String, String)>> {
+    write_as(b, plan, params, model, dir, merge, Dtype::Float32)
 }
 
 /// [`write`], with the weights stored as `dtype` (f32, bf16 or f16). A merge is computed in f32 and
 /// rounded once, to what the file holds: a checkpoint published in bf16 is read back as bf16, at
 /// half the size of the f32 it would otherwise be (7B parameters: 15 GB against 30).
-pub fn write_as(
+pub fn write_as<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
+    params: &[B::Value],
     model: &str,
     dir: &str,
     merge: Option<f32>,
@@ -75,14 +81,13 @@ pub fn write_as(
         "a model is written as f32, bf16 or f16, not {dtype:?}"
     );
     let model = find(plan, model)?;
-    let mut owned = published(plan, params, model, merge)?;
+    let mut owned = published(b, plan, params, model, merge)?;
     if dtype != Dtype::Float32 {
         for (_, _, array) in owned.iter_mut() {
-            *array = array.as_dtype(dtype)?;
+            *array = b.cast(array, dtype)?;
         }
-        eval(owned.iter().map(|(_, _, a)| a))?;
     }
-    save(dir, "model.safetensors", owned)
+    save(b, dir, "model.safetensors", owned)
 }
 
 /// A dtype by the name Ruby gives it.
@@ -103,16 +108,26 @@ pub fn dtype_named(name: &str) -> Result<Dtype> {
 ///
 /// Refused when the model holds no adapter: a file with no tensors
 /// would load as an adapter that changes nothing.
-pub fn write_adapter(plan: &Plan, params: &[Array], model: &str, dir: &str) -> Result<Vec<(String, String)>> {
+pub fn write_adapter<B: Backend>(
+    b: &B,
+    plan: &Plan,
+    params: &[B::Value],
+    model: &str,
+    dir: &str,
+) -> Result<Vec<(String, String)>> {
     let model = find(plan, model)?;
     let prefix = format!("{}.", model.name);
-    let owned: Vec<(String, String, Array)> = plan.paths[model.slice.clone()]
+    let owned: Vec<(String, String, B::Value)> = plan.paths[model.slice.clone()]
         .iter()
         .zip(&params[model.slice.clone()])
         .filter(|(path, _)| path.ends_with(LORA_A) || path.ends_with(LORA_B))
         .map(|(path, array)| {
             let own = path.strip_prefix(&prefix).unwrap_or(path);
-            Ok((path.clone(), format!("{PEFT_PREFIX}{own}"), f32s(array)?))
+            Ok((
+                path.clone(),
+                format!("{PEFT_PREFIX}{own}"),
+                b.cast(array, Dtype::Float32)?,
+            ))
         })
         .collect::<Result<_>>()?;
     anyhow::ensure!(
@@ -121,8 +136,8 @@ pub fn write_adapter(plan: &Plan, params: &[Array], model: &str, dir: &str) -> R
          is no adapter to write; export_model writes the model itself",
         model.name
     );
-    eval(owned.iter().map(|(_, _, a)| a))?;
-    save(dir, "adapter_model.safetensors", owned)
+    b.sync(owned.iter().map(|(_, _, a)| a))?;
+    save(b, dir, "adapter_model.safetensors", owned)
 }
 
 fn find<'a>(plan: &'a Plan, model: &str) -> Result<&'a Model> {
@@ -134,17 +149,14 @@ fn find<'a>(plan: &'a Plan, model: &str) -> Result<&'a Model> {
     })
 }
 
-fn f32s(array: &Array) -> Result<Array> {
-    Ok(if array.dtype() == Dtype::Float32 {
-        array.clone()
-    } else {
-        array.as_dtype(Dtype::Float32)?
-    })
-}
-
 /// Writes `owned` ((old path, new path, array)) to `dir/name` with the
 /// header a loader looks for, reads it back, and returns the renaming.
-fn save(dir: &str, name: &str, owned: Vec<(String, String, Array)>) -> Result<Vec<(String, String)>> {
+fn save<B: Backend>(
+    b: &B,
+    dir: &str,
+    name: &str,
+    owned: Vec<(String, String, B::Value)>,
+) -> Result<Vec<(String, String)>> {
     let dir = Path::new(dir);
     std::fs::create_dir_all(dir)
         .with_context(|| format!("creating {}", dir.display()))?;
@@ -158,18 +170,19 @@ fn save(dir: &str, name: &str, owned: Vec<(String, String, Array)>) -> Result<Ve
         ("format".to_string(), "pt".to_string()),
     ]);
     let file = dir.join(name);
-    Array::save_safetensors(
-        owned.iter().map(|(_, path, array)| (path.as_str(), array)),
-        &metadata,
-        &file,
-    )
-    .with_context(|| format!("writing {name}"))?;
+    let named: Vec<(&str, &B::Value)> = owned
+        .iter()
+        .map(|(_, path, array)| (path.as_str(), array))
+        .collect();
+    b.save_safetensors(&named, Some(&metadata), &file)
+        .with_context(|| format!("writing {name}"))?;
 
     // Read back before saying it is written, for the reason a
     // checkpoint does (docs/plan.md section 15.27): a file that does
     // not load is worse than no file, and finding out here costs one
     // read of what was just written.
-    let read = Array::load_safetensors(&file)
+    let read = b
+        .load_safetensors(&file)
         .context("the export just written does not read back")?;
     for (_, path, _) in &owned {
         anyhow::ensure!(
@@ -198,7 +211,13 @@ fn save(dir: &str, name: &str, owned: Vec<(String, String, Array)>) -> Result<Ve
 /// biases are left out. An adapter's `B A`, times `merge`, is added to
 /// the weight it sits beside, and its two matrices are left out; an
 /// adapter with no `merge` is refused.
-fn published(plan: &Plan, params: &[Array], model: &Model, merge: Option<f32>) -> Result<Vec<(String, String, Array)>> {
+fn published<B: Backend>(
+    b: &B,
+    plan: &Plan,
+    params: &[B::Value],
+    model: &Model,
+    merge: Option<f32>,
+) -> Result<Vec<(String, String, B::Value)>> {
     let prefix = format!("{}.", model.name);
     let slice = model.slice.clone();
     let index_of = |path: &str| plan.index_of(path).filter(|i| slice.contains(i));
@@ -244,34 +263,38 @@ fn published(plan: &Plan, params: &[Array], model: &Model, merge: Option<f32>) -
             let packed = plan.packed.get(&index).with_context(|| {
                 format!("parameter {path:?} is a packed u32 weight that no quantized_matmul reads")
             })?;
-            dequantize(
+            b.dequantize(
                 array,
                 &params[packed.scales],
-                packed.biases.map(|b| &params[b]),
+                packed.biases.map(|i| &params[i]),
                 packed.quantization,
                 Some(Dtype::Float32),
             )?
         } else {
-            f32s(array)?
+            b.cast(array, Dtype::Float32)?
         };
-        if let (Some(&(a, b)), Some(scale)) = (adapters.get(path), merge) {
+        if let (Some(&(up, down)), Some(scale)) = (adapters.get(path), merge) {
             // W + scale · B A, in f32: A is [rank, d_in], B is [d_out, rank],
             // so B A is the weight's own [d_out, d_in].
-            let delta = f32s(&params[b])?.matmul(f32s(&params[a])?)?.multiply(Array::from_f32(scale)?)?;
-            value = value.add(&delta)?;
+            let product = b.matmul(
+                &b.cast(&params[down], Dtype::Float32)?,
+                &b.cast(&params[up], Dtype::Float32)?,
+            )?;
+            let delta = b.mul(&product, &b.f32(scale)?)?;
+            value = b.add(&value, &delta)?;
         }
         owned.push((path.clone(), path.strip_prefix(&prefix).unwrap_or(path).to_string(), value));
     }
-    eval(owned.iter().map(|(_, _, a)| a))?;
+    b.sync(owned.iter().map(|(_, _, a)| a))?;
     Ok(owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::testing::{backend, read as values, V};
     use crate::fixtures;
     use crate::plan::Weights;
-    use crate::tensor::{to_tensor, Values};
 
     /// A quantized base is exported as the numbers its words stand for,
     /// in the weight's own shape, and its scales and biases stay behind:
@@ -280,11 +303,22 @@ mod tests {
     fn a_quantized_model_exports_the_numbers_its_weights_stand_for() {
         use fixtures::quantized::{weight, D_IN, D_OUT};
         let dir = tempfile::tempdir().unwrap();
-        let files = std::collections::BTreeMap::from([("m".to_string(), fixtures::quantized::file(dir.path(), false))]);
-        let (plan, params) =
-            Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] }).unwrap();
+        let files = std::collections::BTreeMap::from([(
+            "m".to_string(),
+            fixtures::quantized::file(dir.path(), false),
+        )]);
+        let b = backend();
+        let (plan, params) = Plan::open(
+            &b,
+            &fixtures::quantized::config(),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        )
+        .unwrap();
         let out = dir.path().join("out");
-        let renamed = write(&plan, &params, "m", out.to_str().unwrap(), None).unwrap();
+        let renamed = write(&b, &plan, &params, "m", out.to_str().unwrap(), None).unwrap();
         assert_eq!(
             renamed,
             vec![
@@ -293,7 +327,9 @@ mod tests {
                 ("m.head.weight".to_string(), "head.weight".to_string()),
             ]
         );
-        let arrays = Array::load_safetensors(out.join("model.safetensors")).unwrap();
+        let arrays = backend()
+            .load_safetensors(&out.join("model.safetensors"))
+            .unwrap();
         assert_eq!(arrays.len(), 3, "no scales, no biases");
         let proj = &arrays["proj.weight"];
         assert_eq!(proj.dtype(), Dtype::Float32);
@@ -313,14 +349,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
 
-        let said = write(&plan, &params, "m", out.to_str().unwrap(), None).unwrap_err().to_string();
+        let said = write(&backend(), &plan, &params, "m", out.to_str().unwrap(), None)
+            .unwrap_err()
+            .to_string();
         assert!(said.contains("trained through an adapter"), "{said}");
         assert!(said.contains("\"m.l.weight\""), "{said}");
         assert!(!out.join("model.safetensors").exists());
 
-        let renamed = write(&plan, &params, "m", out.to_str().unwrap(), Some(2.0)).unwrap();
-        assert_eq!(renamed, vec![("m.l.weight".to_string(), "l.weight".to_string())]);
-        let arrays = Array::load_safetensors(out.join("model.safetensors")).unwrap();
+        let renamed = write(
+            &backend(),
+            &plan,
+            &params,
+            "m",
+            out.to_str().unwrap(),
+            Some(2.0),
+        )
+        .unwrap();
+        assert_eq!(
+            renamed,
+            vec![("m.l.weight".to_string(), "l.weight".to_string())]
+        );
+        let arrays = backend()
+            .load_safetensors(&out.join("model.safetensors"))
+            .unwrap();
         assert_eq!(arrays.len(), 1);
         assert_eq!(values(&arrays["l.weight"]), vec![6.5, 11.0]);
     }
@@ -333,10 +384,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, dtype, exact) in [("bf16", Dtype::Bfloat16, true), ("f16", Dtype::Float16, true), ("f32", Dtype::Float32, true)] {
             let out = dir.path().join(name);
-            write_as(&plan, &params, "m", out.to_str().unwrap(), Some(2.0), dtype_named(name).unwrap()).unwrap();
-            let arrays = Array::load_safetensors(out.join("model.safetensors")).unwrap();
+            let b = backend();
+            write_as(&b, &plan, &params, "m", out.to_str().unwrap(), Some(2.0), dtype_named(name).unwrap()).unwrap();
+            let arrays = b.load_safetensors(&out.join("model.safetensors")).unwrap();
             assert_eq!(arrays["l.weight"].dtype(), dtype, "{name}");
-            let back = arrays["l.weight"].as_dtype(Dtype::Float32).unwrap();
+            let back = b.cast(&arrays["l.weight"], Dtype::Float32).unwrap();
             assert_eq!(values(&back), vec![6.5, 11.0], "{name}: 6.5 and 11 are exact in it ({exact})");
         }
         assert!(dtype_named("f64").is_err());
@@ -351,7 +403,8 @@ mod tests {
         let (plan, params) = open(fixtures::adapted());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("adapter");
-        let renamed = write_adapter(&plan, &params, "m", out.to_str().unwrap()).unwrap();
+        let renamed =
+            write_adapter(&backend(), &plan, &params, "m", out.to_str().unwrap()).unwrap();
         assert_eq!(
             renamed,
             vec![
@@ -359,26 +412,23 @@ mod tests {
                 ("m.l.lora_B.weight".to_string(), "base_model.model.l.lora_B.weight".to_string()),
             ]
         );
-        let arrays = Array::load_safetensors(out.join("adapter_model.safetensors")).unwrap();
+        let arrays = backend()
+            .load_safetensors(&out.join("adapter_model.safetensors"))
+            .unwrap();
         assert_eq!(arrays.len(), 2);
         assert_eq!(values(&arrays["base_model.model.l.lora_A.weight"]), vec![1.0, 2.0]);
         assert_eq!(values(&arrays["base_model.model.l.lora_B.weight"]), vec![3.0]);
 
         let (plan, params) = open(fixtures::scaled_mean());
-        let said = write_adapter(&plan, &params, "m", out.to_str().unwrap()).unwrap_err().to_string();
+        let said = write_adapter(&backend(), &plan, &params, "m", out.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
         assert!(said.contains("holds no adapter"), "{said}");
     }
 
-    fn open(which: (String, String)) -> (Plan, Vec<Array>) {
+    fn open(which: (String, String)) -> (Plan, Vec<V>) {
         let (config, weights) = which;
-        Plan::open(&config, Weights::Inline(&weights)).unwrap()
-    }
-
-    fn values(array: &Array) -> Vec<f32> {
-        match to_tensor(array).unwrap().values {
-            Values::F32(v) => v,
-            Values::I32(v) => v.iter().map(|&i| i as f32).collect(),
-        }
+        Plan::open(&backend(), &config, Weights::Inline(&weights)).unwrap()
     }
 
     #[test]
@@ -389,15 +439,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let export_to = dir.path().join("out").display().to_string();
 
-        let renamed = write(&plan, &params, "student", &export_to, None).unwrap();
-        assert_eq!(renamed, vec![("student.scale".to_string(), "scale".to_string())]);
+        let renamed = write(&backend(), &plan, &params, "student", &export_to, None).unwrap();
+        assert_eq!(
+            renamed,
+            vec![("student.scale".to_string(), "scale".to_string())]
+        );
 
         let file = std::path::Path::new(&export_to).join("model.safetensors");
-        let arrays = Array::load_safetensors(&file).unwrap();
+        let arrays = backend().load_safetensors(&file).unwrap();
         assert_eq!(arrays.len(), 1, "only the student's parameter is exported");
         let array = &arrays["scale"];
         assert_eq!(array.dtype(), Dtype::Float32);
-        assert_eq!(to_tensor(array).unwrap().shape, vec![2]);
+        assert_eq!(backend().download(array).unwrap().shape, vec![2]);
         let held = &params[plan.index_of("student.scale").unwrap()];
         let (exported, held) = (values(array), values(held));
         for (got, want) in exported.iter().zip(&held) {
@@ -412,7 +465,15 @@ mod tests {
         let (plan, params) = open(fixtures::teacher_and_student());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
-        write(&plan, &params, "student", &out.display().to_string(), None).unwrap();
+        write(
+            &backend(),
+            &plan,
+            &params,
+            "student",
+            &out.display().to_string(),
+            None,
+        )
+        .unwrap();
 
         let bytes = std::fs::read(out.join("model.safetensors")).unwrap();
         let length = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
@@ -425,7 +486,15 @@ mod tests {
     fn a_model_name_this_run_does_not_have_is_refused() {
         let (plan, params) = open(fixtures::scaled_mean());
         let dir = tempfile::tempdir().unwrap();
-        let e = write(&plan, &params, "elsewhere", &dir.path().display().to_string(), None).unwrap_err();
+        let e = write(
+            &backend(),
+            &plan,
+            &params,
+            "elsewhere",
+            &dir.path().display().to_string(),
+            None,
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("no model named"), "{e}");
     }
 }

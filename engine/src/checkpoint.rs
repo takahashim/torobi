@@ -29,9 +29,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use crate::mlxc::Array;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{Backend, Value};
 use crate::optimizer::{Config as OptimizerConfig, Moments, Optimizer};
 use crate::plan::Plan;
 use crate::tensor::dtype_spelling;
@@ -90,7 +90,7 @@ fn saved_by_default() -> bool {
 }
 
 /// The state a checkpoint holds, on its way in or out.
-pub struct State<'a> {
+pub struct State<'a, V> {
     pub config_digest: &'a str,
     /// The GraphConfig itself, as the caller handed it over. Its digest
     /// must be `config_digest`, which the read-back check confirms.
@@ -100,13 +100,13 @@ pub struct State<'a> {
     pub optimizer: &'a OptimizerConfig,
     pub optimizer_steps: u64,
     /// Every parameter, by qualified path, in declaration order.
-    pub parameters: Vec<(String, &'a Array)>,
+    pub parameters: Vec<(String, &'a V)>,
     /// Which of them are differentiated, as positions into `parameters`.
     pub argnums: &'a [i32],
     /// The optimizer's slots, parallel to `argnums`.
-    pub slots: Option<(&'a [Array], &'a [Array])>,
+    pub slots: Option<(&'a [V], &'a [V])>,
     /// The RNG key, so a resumed run draws what a continuous one would.
-    pub rng: &'a Array,
+    pub rng: &'a V,
     pub seed: u64,
     /// The caller's own record, written verbatim.
     pub run: serde_json::Value,
@@ -120,7 +120,7 @@ pub struct State<'a> {
 impl Manifest {
     /// What a checkpoint claims, read off the state it is being written
     /// from.
-    fn of(state: &State<'_>) -> Result<Self> {
+    fn of<V: Value>(state: &State<'_, V>) -> Result<Self> {
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             config_digest: state.config_digest.to_string(),
@@ -163,7 +163,11 @@ impl Manifest {
 /// Three steps, and the order is the point: lay the whole thing out
 /// somewhere it does not yet count, read it back, and only then let it
 /// take the name.
-pub fn write(dir: impl AsRef<Path>, state: State<'_>) -> Result<PathBuf> {
+pub fn write<B: Backend>(
+    b: &B,
+    dir: impl AsRef<Path>,
+    state: State<'_, B::Value>,
+) -> Result<PathBuf> {
     let dir = dir.as_ref();
     let staging = dir.with_extension("writing");
     if staging.exists() {
@@ -172,32 +176,30 @@ pub fn write(dir: impl AsRef<Path>, state: State<'_>) -> Result<PathBuf> {
     std::fs::create_dir_all(&staging)
         .with_context(|| format!("creating {}", staging.display()))?;
 
-    lay_out(&staging, &state)?;
+    lay_out(b, &staging, &state)?;
     // Nothing claims the name before it reads back: the manifest parses,
     // every tensor loads, and each one is what the manifest says.
-    read(&staging).context("the checkpoint just written does not read back")?;
+    read(b, &staging).context("the checkpoint just written does not read back")?;
     publish(&staging, dir)?;
     Ok(dir.to_path_buf())
 }
 
 /// Writes the five files into a directory that does not count yet.
-fn lay_out(staging: &Path, state: &State<'_>) -> Result<()> {
+fn lay_out<B: Backend>(b: &B, staging: &Path, state: &State<'_, B::Value>) -> Result<()> {
     std::fs::write(staging.join(GRAPH_FILE), state.graph_json).context("writing the graph")?;
 
-    Array::save_safetensors(
-        state
-            .parameters
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !state.light || state.argnums.contains(&(*i as i32)))
-            .map(|(_, (path, array))| (path, *array)),
-        None,
-        staging.join("parameters.safetensors"),
-    )
-    .context("writing parameters")?;
+    let parameters: Vec<(&str, &B::Value)> = state
+        .parameters
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !state.light || state.argnums.contains(&(*i as i32)))
+        .map(|(_, (path, array))| (path.as_str(), *array))
+        .collect();
+    b.save_safetensors(&parameters, None, &staging.join("parameters.safetensors"))
+        .context("writing parameters")?;
 
     if let Some((m, v)) = state.slots {
-        let named: Vec<(String, &Array)> = state
+        let named: Vec<(String, &B::Value)> = state
             .argnums
             .iter()
             .enumerate()
@@ -206,16 +208,17 @@ fn lay_out(staging: &Path, state: &State<'_>) -> Result<()> {
                 [(format!("m/{path}"), &m[slot]), (format!("v/{path}"), &v[slot])]
             })
             .collect();
-        Array::save_safetensors(
-            named.iter().map(|(k, a)| (k, *a)),
-            None,
-            staging.join("optimizer.safetensors"),
-        )
-        .context("writing optimizer state")?;
+        let named: Vec<(&str, &B::Value)> = named.iter().map(|(k, a)| (k.as_str(), *a)).collect();
+        b.save_safetensors(&named, None, &staging.join("optimizer.safetensors"))
+            .context("writing optimizer state")?;
     }
 
-    Array::save_safetensors([("key", state.rng)], None, staging.join("random.safetensors"))
-        .context("writing the RNG state")?;
+    b.save_safetensors(
+        &[("key", state.rng)],
+        None,
+        &staging.join("random.safetensors"),
+    )
+    .context("writing the RNG state")?;
 
     std::fs::write(
         staging.join("manifest.json"),
@@ -294,30 +297,30 @@ pub fn read_manifest(dir: impl AsRef<Path>) -> Result<Manifest> {
 }
 
 /// What a checkpoint holds, read back.
-pub struct Loaded {
+pub struct Loaded<V> {
     pub manifest: Manifest,
-    pub parameters: HashMap<String, Array>,
+    pub parameters: HashMap<String, V>,
     /// (m, v) by parameter path. Empty when the optimizer has no slots.
-    pub slots: HashMap<String, (Array, Array)>,
-    pub rng: Option<Array>,
+    pub slots: HashMap<String, (V, V)>,
+    pub rng: Option<V>,
 }
 
 /// The run a checkpoint is being restored into: what it has to match.
-pub struct Run<'a> {
+pub struct Run<'a, B: Backend> {
     pub plan: &'a Plan,
-    pub params: &'a [Array],
+    pub params: &'a [B::Value],
     pub argnums: &'a [i32],
-    pub optimizer: &'a Optimizer,
+    pub optimizer: &'a Optimizer<B>,
 }
 
 /// A checkpoint that has been read and found to belong to the run.
 ///
 /// Exists only after every check has passed, which is what makes
 /// `TrainState::restore` a commit rather than a sequence of hopes.
-pub struct Accepted {
-    pub params: Vec<Array>,
-    pub moments: Moments,
-    pub rng: Array,
+pub struct Accepted<V> {
+    pub params: Vec<V>,
+    pub moments: Moments<V>,
+    pub rng: V,
     pub seed: u64,
     pub step: usize,
     pub optimizer_steps: u64,
@@ -328,10 +331,10 @@ pub struct Accepted {
 /// Whether a checkpoint belongs to a run is a question about the
 /// checkpoint's contents, asked here beside the code that writes and reads
 /// them; the training state only commits what passes.
-impl Loaded {
+impl<V: Value> Loaded<V> {
     /// Checks all of this checkpoint against the run that would restore
     /// it, and hands back what it would restore. Touches nothing.
-    pub fn accept(&self, run: &Run<'_>) -> Result<Accepted> {
+    pub fn accept<B: Backend<Value = V>>(&self, run: &Run<'_, B>) -> Result<Accepted<V>> {
         let (plan, manifest) = (run.plan, &self.manifest);
         anyhow::ensure!(
             manifest.config_digest == plan.config_digest,
@@ -412,7 +415,7 @@ impl Loaded {
     /// An AdamW session restored without moments used to index past the
     /// end of an empty vector on its next step, which is why this refuses
     /// rather than filling in.
-    fn moments_for(&self, run: &Run<'_>) -> Result<Moments> {
+    fn moments_for<B: Backend<Value = V>>(&self, run: &Run<'_, B>) -> Result<Moments<V>> {
         if !run.optimizer.wants_slots() {
             anyhow::ensure!(
                 self.slots.is_empty(),
@@ -446,7 +449,7 @@ impl Loaded {
     }
 }
 
-pub fn read(dir: impl AsRef<Path>) -> Result<Loaded> {
+pub fn read<B: Backend>(b: &B, dir: impl AsRef<Path>) -> Result<Loaded<B::Value>> {
     let dir = dir.as_ref();
     let manifest = read_manifest(dir)?;
     // Read to be checked against the manifest, not to be handed on: what
@@ -464,7 +467,8 @@ pub fn read(dir: impl AsRef<Path>) -> Result<Loaded> {
             &manifest.config_digest[..12.min(manifest.config_digest.len())]
         );
     }
-    let parameters = Array::load_safetensors(dir.join("parameters.safetensors"))
+    let parameters = b
+        .load_safetensors(&dir.join("parameters.safetensors"))
         .context("reading parameters")?;
     for entry in manifest.parameters.iter().filter(|entry| entry.saved) {
         let array = parameters
@@ -489,8 +493,9 @@ pub fn read(dir: impl AsRef<Path>) -> Result<Loaded> {
     let optimizer_path = dir.join("optimizer.safetensors");
     let mut slots = HashMap::new();
     if optimizer_path.exists() {
-        let arrays =
-            Array::load_safetensors(&optimizer_path).context("reading optimizer state")?;
+        let arrays = b
+            .load_safetensors(&optimizer_path)
+            .context("reading optimizer state")?;
         for (key, array) in &arrays {
             let Some(path) = key.strip_prefix("m/") else {
                 continue;
@@ -501,7 +506,8 @@ pub fn read(dir: impl AsRef<Path>) -> Result<Loaded> {
             slots.insert(path.to_string(), (array.clone(), v.clone()));
         }
     }
-    let rng = Array::load_safetensors(dir.join("random.safetensors"))
+    let rng = b
+        .load_safetensors(&dir.join("random.safetensors"))
         .context("reading the RNG state")?
         .remove("key");
     Ok(Loaded {

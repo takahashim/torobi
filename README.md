@@ -9,15 +9,21 @@ A Rust engine (via MLX) owns the execution, and the boundary between them is abo
 
 ## Requirements
 
-- Apple Silicon Mac
 - Ruby 3.3 or newer
-- no Metal toolchain: a pre-built MLX is fetched and checked at build time
-  (`lib/torobi/mlx_prebuilt.rb`), and the engine binds its mlx-c directly
+- an Apple Silicon Mac, where the engine computes with MLX on Metal; or
+  Linux x86_64 with a Vulkan driver, where it computes with its own wgpu
+  backend (AMD and Intel through Mesa; NVIDIA through its driver's Vulkan,
+  which is not yet measured; see `docs/wgpu.md`). No CUDA.
+- no Metal toolchain: on a Mac a pre-built MLX is fetched and checked at
+  build time (`lib/torobi/mlx_prebuilt.rb`), and the engine binds its
+  mlx-c directly. On Linux nothing is fetched: the kernels are WGSL,
+  compiled by the Vulkan driver at run time.
 - a Rust toolchain, only for a source install (a precompiled gem needs none)
 
 ## Install
 
-The precompiled gem for Apple Silicon installs with no Rust toolchain:
+The precompiled gems for Apple Silicon and Linux x86_64 install with no
+Rust toolchain:
 
 ```sh
 gem install torobi
@@ -253,7 +259,8 @@ Apache-2.0) as its reference.
 The `arm64-darwin` platform gem links MLX's compiled code into
 `torobi.bundle`, so it redistributes it: the notices for MLX, mlx-c,
 gguflib and mlx-rs travel in [`licenses/`](./licenses). A source install
-fetches the pre-built MLX, mlx-c included, from `takahashim/mlx-prebuilt`
-and links it on your machine, so the package you download carries no MLX
-bytes. `docs/vendoring.md` names all of them, with their licences and with
-what a redistributor owes.
+on a Mac fetches the pre-built MLX, mlx-c included, from
+`takahashim/mlx-prebuilt` and links it on your machine, so the package you
+download carries no MLX bytes. The `x86_64-linux` platform gem is the
+wgpu backend and carries no MLX at all. `docs/vendoring.md` names all of
+them, with their licences and with what a redistributor owes.

@@ -98,6 +98,7 @@ unary! {
     log => mlx_log,
     cos => mlx_cos,
     sin => mlx_sin,
+    sign => mlx_sign,
 }
 
 binary! {
@@ -107,6 +108,8 @@ binary! {
     divide => mlx_divide,
     matmul => mlx_matmul,
     power => mlx_power,
+    greater => mlx_greater,
+    equal => mlx_equal,
 }
 
 reduce_all! {
@@ -127,6 +130,7 @@ with_ints! {
     transpose_axes => mlx_transpose_axes,
     expand_dims_axes => mlx_expand_dims_axes,
     squeeze_axes => mlx_squeeze_axes,
+    broadcast_to => mlx_broadcast_to,
 }
 
 impl Array {
@@ -164,7 +168,7 @@ impl Array {
         })
     }
 
-    fn zeros_dtype(shape: &[i32], dtype: Dtype) -> Result<Array> {
+    pub(crate) fn zeros_dtype(shape: &[i32], dtype: Dtype) -> Result<Array> {
         Array::on_stream("mlx_zeros", |res, s| unsafe {
             sys::mlx_zeros(res, shape.as_ptr(), shape.len(), dtype.to_raw(), s)
         })
@@ -196,6 +200,49 @@ unary_function! {
 pub fn zeros_like(a: impl AsRef<Array>) -> Result<Array> {
     let a = a.as_ref();
     Array::zeros_dtype(a.shape(), a.dtype())
+}
+
+/// `x` where `condition` holds, `y` elsewhere.
+pub fn where_(
+    condition: impl AsRef<Array>,
+    x: impl AsRef<Array>,
+    y: impl AsRef<Array>,
+) -> Result<Array> {
+    let (c, x, y) = (
+        condition.as_ref().as_raw(),
+        x.as_ref().as_raw(),
+        y.as_ref().as_raw(),
+    );
+    Array::on_stream("mlx_where", |res, s| unsafe {
+        sys::mlx_where(res, c, x, y, s)
+    })
+}
+
+/// `a` with `before` and `after` copies of `value` added along `axis`.
+pub fn pad(
+    a: impl AsRef<Array>,
+    axis: i32,
+    before: i32,
+    after: i32,
+    value: impl AsRef<Array>,
+) -> Result<Array> {
+    let (a, value) = (a.as_ref().as_raw(), value.as_ref().as_raw());
+    let (axes, low, high) = ([axis], [before], [after]);
+    Array::on_stream("mlx_pad", |res, s| unsafe {
+        sys::mlx_pad(
+            res,
+            a,
+            axes.as_ptr(),
+            1,
+            low.as_ptr(),
+            1,
+            high.as_ptr(),
+            1,
+            value,
+            c"constant".as_ptr(),
+            s,
+        )
+    })
 }
 
 pub fn maximum(a: impl AsRef<Array>, b: impl AsRef<Array>) -> Result<Array> {
@@ -255,6 +302,44 @@ pub mod indexing {
         let a = flat.as_ref().unwrap_or(a.as_ref()).as_raw();
         let at = indices.as_ref().as_raw();
         Array::on_stream("mlx_take_along_axis", |res, s| unsafe { sys::mlx_take_along_axis(res, a, at, axis, s) })
+    }
+
+    /// `a` with `values` added at the positions `indices` names along
+    /// `axis`: the inverse of `take_along_axis`, summing where positions
+    /// repeat. `indices` and `values` have one shape.
+    pub fn scatter_add_along_axis(
+        a: impl AsRef<Array>,
+        indices: impl AsRef<Array>,
+        values: impl AsRef<Array>,
+        axis: i32,
+    ) -> Result<Array> {
+        let (a, at, values) = (
+            a.as_ref().as_raw(),
+            indices.as_ref().as_raw(),
+            values.as_ref().as_raw(),
+        );
+        Array::on_stream("mlx_scatter_add_axis", |res, s| unsafe {
+            sys::mlx_scatter_add_axis(res, a, at, values, axis, s)
+        })
+    }
+
+    /// `a` with `updates` added to the slices along `axis` that `indices`
+    /// names: the inverse of `take_axis`, summing where an index repeats.
+    /// `indices` is one-dimensional, and `updates` is
+    /// `[indices.len(), 1, ...a.shape[axis + 1..]]` for axis 0, as MLX's
+    /// `scatter_add` lays it out.
+    pub fn scatter_add(
+        a: impl AsRef<Array>,
+        indices: impl AsRef<Array>,
+        updates: impl AsRef<Array>,
+        axis: i32,
+    ) -> Result<Array> {
+        let vector = Vector::of(std::iter::once(indices.as_ref()))?;
+        let (a, updates) = (a.as_ref().as_raw(), updates.as_ref().as_raw());
+        let axes = [axis];
+        Array::on_stream("mlx_scatter_add", |res, s| unsafe {
+            sys::mlx_scatter_add(res, a, vector.as_raw(), updates, axes.as_ptr(), 1, s)
+        })
     }
 }
 

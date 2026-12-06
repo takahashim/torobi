@@ -230,6 +230,26 @@ class LifecycleTest < Minitest::Test
     assert_operator Torobi::Memory.clear_cache!, :>, 0, "clearing gives it back"
   end
 
+  # A thousand steps hold no more memory than a hundred: nothing a step
+  # makes outlives it (docs/plan.md section 12, item 7). Read after the
+  # steps rather than during one, since a step's own buffers are its own.
+  # Ruby collects before each reading: an earlier test's objects that are
+  # collected between the two would otherwise make the second smaller
+  # (CI saw 49676 then 16648 bytes), and only growth is a leak.
+  def test_a_thousand_steps_hold_active_memory_flat
+    Torobi::Session.open(config, weights: weights) do |s|
+      100.times { s.step!(batch) }
+      GC.start
+      after_hundred = Torobi::Memory.active
+      900.times { s.step!(batch) }
+      GC.start
+
+      assert_operator Torobi::Memory.active, :<=, after_hundred,
+                      "active memory grew over 900 more steps"
+      assert_equal 1000, s.step
+    end
+  end
+
   def test_the_peak_can_be_forgotten_and_the_limit_set
     Torobi::Session.open(config, weights: weights) { |s| s.step!(batch) }
     Torobi::Memory.reset_peak!

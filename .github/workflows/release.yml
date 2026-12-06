@@ -114,10 +114,80 @@ jobs:
           path: "*.gem"
           if-no-files-found: error
 
+  compile-linux:
+    name: Compile x86_64-linux (Ruby ${{ matrix.ruby }})
+    # The Linux gem is the wgpu backend (docs/wgpu.md Phase 6): Vulkan at
+    # run time, nothing fetched at build time, no CUDA anywhere.
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "3.4", "4.0"]
+    env:
+      TOROBI_BACKEND: wgpu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Compile the extension
+        run: bundle exec rake compile
+      - name: Stage the compiled extension under its ABI subdir
+        run: |
+          minor="$(ruby -e 'print RUBY_VERSION[/\d+\.\d+/]')"
+          dlext="$(ruby -e 'print RbConfig::CONFIG["DLEXT"]')"
+          mkdir -p "artifact/${minor}"
+          cp "lib/torobi/torobi.${dlext}" "artifact/${minor}/torobi.${dlext}"
+          ls -l "artifact/${minor}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-x86_64-linux-${{ matrix.ruby }}
+          path: artifact/
+          if-no-files-found: error
+
+  native-gem-linux:
+    name: Native gem x86_64-linux
+    needs: compile-linux
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - name: Download the per-ABI extensions
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bin-x86_64-linux-*
+          merge-multiple: true
+          path: staged
+      - name: Place them under lib/torobi/<abi>/
+        run: |
+          mkdir -p lib/torobi
+          cp -r staged/* lib/torobi/
+          find lib/torobi -maxdepth 2 -name 'torobi.*' -print
+      - name: Build the platform gem
+        run: ruby script/build_platform_gem.rb x86_64-linux
+      - name: Verify it installs without recompiling, and runs on lavapipe
+        env:
+          TOROBI_SOFTWARE_GPU: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          gem install torobi-*-x86_64-linux.gem --local
+          ruby -e 'require "torobi"; puts Torobi::VERSION; puts Torobi::Native.build_info["device"]'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gem-x86_64-linux
+          path: "*.gem"
+          if-no-files-found: error
+
   # --- attach every gem to a GitHub Release (on a version tag) ----------------
   release:
     name: GitHub Release
-    needs: [source-gem, native-gem]
+    needs: [source-gem, native-gem, native-gem-linux]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -147,7 +217,7 @@ jobs:
   # through this gated environment.
   publish:
     name: Publish to RubyGems
-    needs: [source-gem, native-gem]
+    needs: [source-gem, native-gem, native-gem-linux]
     if: >-
       startsWith(github.ref, 'refs/tags/') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_to_rubygems)

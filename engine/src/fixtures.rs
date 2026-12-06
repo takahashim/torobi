@@ -308,8 +308,21 @@ pub fn adapted() -> (String, String) {
 /// base something to be left alone against.
 pub mod quantized {
     use super::*;
-    use crate::mlxc::quantized::{quantize, Mode, Quantization};
-    use crate::mlxc::Array;
+    use crate::backend::testing::{backend, f32s, V};
+    use crate::backend::{Backend, Dtype, Mode, Ops, Quantization};
+
+    /// Writes `named` as a safetensors file at `path`.
+    fn save(named: &[(&str, V)], path: &std::path::Path) {
+        let refs: Vec<(&str, &V)> = named.iter().map(|(n, a)| (*n, a)).collect();
+        backend().save_safetensors(&refs, None, path).unwrap();
+    }
+
+    /// `rows × cols` of `values`, in bf16.
+    fn bf16(values: &[f32], shape: &[i32]) -> V {
+        backend()
+            .cast(&f32s(values, shape), Dtype::Bfloat16)
+            .unwrap()
+    }
 
     pub const D_IN: usize = 64;
     pub const D_OUT: usize = 8;
@@ -376,17 +389,18 @@ pub mod quantized {
     /// `proj` quantized, `head` as numbers, and `emb` as numbers or, as
     /// mlx-lm publishes an embedding, quantized too. Returns the path.
     pub fn file(dir: &std::path::Path, embedding_packed: bool) -> std::path::PathBuf {
-        let proj = Array::from_slice(&weight(D_OUT), &[D_OUT as i32, D_IN as i32]).unwrap();
-        let proj = quantize(proj, QUANTIZATION).unwrap();
-        let emb = Array::from_slice(&weight(EMB_ROWS), &[EMB_ROWS as i32, D_IN as i32]).unwrap();
+        let b = backend();
+        let proj = f32s(&weight(D_OUT), &[D_OUT as i32, D_IN as i32]);
+        let proj = b.quantize(&proj, QUANTIZATION).unwrap();
+        let emb = f32s(&weight(EMB_ROWS), &[EMB_ROWS as i32, D_IN as i32]);
         let mut named = vec![
             ("proj.weight", proj.weight),
             ("proj.scales", proj.scales),
             ("proj.biases", proj.biases.unwrap()),
-            ("head.weight", Array::from_slice(&[1.0f32; D_OUT], &[D_OUT as i32]).unwrap()),
+            ("head.weight", f32s(&[1.0f32; D_OUT], &[D_OUT as i32])),
         ];
         if embedding_packed {
-            let packed = quantize(emb, QUANTIZATION).unwrap();
+            let packed = b.quantize(&emb, QUANTIZATION).unwrap();
             named.push(("emb.weight", packed.weight));
             named.push(("emb.scales", packed.scales));
             named.push(("emb.biases", packed.biases.unwrap()));
@@ -394,30 +408,34 @@ pub mod quantized {
             named.push(("emb.weight", emb));
         }
         let path = dir.join("model.safetensors");
-        Array::save_safetensors(named.iter().map(|(n, a)| (*n, a)), None, &path).unwrap();
+        save(&named, &path);
         path
     }
 
     /// The file a bf16 checkpoint of this model is: `proj.weight` as
     /// numbers, in bf16, with no scales beside it. Returns the path and
     /// the array written, for what quantizing it should give.
-    pub fn file_bf16(dir: &std::path::Path) -> (std::path::PathBuf, Array) {
+    pub fn file_bf16(dir: &std::path::Path) -> (std::path::PathBuf, V) {
         file_bf16_sized(dir, D_OUT, D_IN)
     }
 
-    pub fn file_bf16_sized(dir: &std::path::Path, d_out: usize, d_in: usize) -> (std::path::PathBuf, Array) {
-        let proj = Array::from_slice(&weight_sized(d_out, d_in), &[d_out as i32, d_in as i32])
-            .unwrap()
-            .as_dtype(crate::mlxc::Dtype::Bfloat16)
-            .unwrap();
-        let emb = Array::from_slice(&weight_sized(EMB_ROWS, d_in), &[EMB_ROWS as i32, d_in as i32]).unwrap();
+    pub fn file_bf16_sized(
+        dir: &std::path::Path,
+        d_out: usize,
+        d_in: usize,
+    ) -> (std::path::PathBuf, V) {
+        let proj = bf16(&weight_sized(d_out, d_in), &[d_out as i32, d_in as i32]);
+        let emb = f32s(
+            &weight_sized(EMB_ROWS, d_in),
+            &[EMB_ROWS as i32, d_in as i32],
+        );
         let named = [
             ("proj.weight", proj.clone()),
-            ("head.weight", Array::from_slice(&vec![1.0f32; d_out], &[d_out as i32]).unwrap()),
+            ("head.weight", f32s(&vec![1.0f32; d_out], &[d_out as i32])),
             ("emb.weight", emb),
         ];
         let path = dir.join("model.safetensors");
-        Array::save_safetensors(named.iter().map(|(n, a)| (*n, a)), None, &path).unwrap();
+        save(&named, &path);
         (path, proj)
     }
 
@@ -467,52 +485,53 @@ pub mod quantized {
             "outputs": {"loss": format!("node:{loss}")},
         });
 
-        let weights: Vec<(String, Array)> = (0..n)
+        let weights: Vec<(String, V)> = (0..n)
             .map(|i| {
-                let w = Array::from_slice(&weight_sized(d_out, d_in), &[d_out as i32, d_in as i32])
-                    .unwrap()
-                    .as_dtype(crate::mlxc::Dtype::Bfloat16)
-                    .unwrap();
+                let w = bf16(&weight_sized(d_out, d_in), &[d_out as i32, d_in as i32]);
                 (format!("l{i}.weight"), w)
             })
             .chain(std::iter::once((
                 "head.weight".to_string(),
-                Array::from_slice(&vec![1.0f32; d_out], &[d_out as i32]).unwrap(),
+                f32s(&vec![1.0f32; d_out], &[d_out as i32]),
             )))
             .collect();
         let path = dir.join("model.safetensors");
-        Array::save_safetensors(weights.iter().map(|(n, a)| (n.as_str(), a)), None, &path).unwrap();
-        (super::config(json!({"m": graph}), Value::Null, json!(["m"])), path)
+        let refs: Vec<(&str, &V)> = weights.iter().map(|(n, a)| (n.as_str(), a)).collect();
+        backend().save_safetensors(&refs, None, &path).unwrap();
+        (
+            super::config(json!({"m": graph}), Value::Null, json!(["m"])),
+            path,
+        )
     }
 
     /// The same, with `proj.weight` replaced by `proj`: a file that holds
     /// the weight as numbers of some other shape.
-    pub fn file_with_proj(dir: &std::path::Path, proj: Array) -> std::path::PathBuf {
-        let emb = Array::from_slice(&weight(EMB_ROWS), &[EMB_ROWS as i32, D_IN as i32]).unwrap();
+    pub fn file_with_proj(dir: &std::path::Path, proj: V) -> std::path::PathBuf {
+        let emb = f32s(&weight(EMB_ROWS), &[EMB_ROWS as i32, D_IN as i32]);
         let named = [
             ("proj.weight", proj),
-            ("head.weight", Array::from_slice(&[1.0f32; D_OUT], &[D_OUT as i32]).unwrap()),
+            ("head.weight", f32s(&[1.0f32; D_OUT], &[D_OUT as i32])),
             ("emb.weight", emb),
         ];
         let path = dir.join("model.safetensors");
-        Array::save_safetensors(named.iter().map(|(n, a)| (*n, a)), None, &path).unwrap();
+        save(&named, &path);
         path
     }
 
     /// The same file with `emb` replaced: what a file that is wrong in
     /// one way looks like.
-    pub fn file_with(dir: &std::path::Path, emb: Vec<(&str, Array)>) -> std::path::PathBuf {
-        let proj = Array::from_slice(&weight(D_OUT), &[D_OUT as i32, D_IN as i32]).unwrap();
-        let proj = quantize(proj, QUANTIZATION).unwrap();
+    pub fn file_with(dir: &std::path::Path, emb: Vec<(&str, V)>) -> std::path::PathBuf {
+        let proj = f32s(&weight(D_OUT), &[D_OUT as i32, D_IN as i32]);
+        let proj = backend().quantize(&proj, QUANTIZATION).unwrap();
         let mut named = vec![
             ("proj.weight", proj.weight),
             ("proj.scales", proj.scales),
             ("proj.biases", proj.biases.unwrap()),
-            ("head.weight", Array::from_slice(&[1.0f32; D_OUT], &[D_OUT as i32]).unwrap()),
+            ("head.weight", f32s(&[1.0f32; D_OUT], &[D_OUT as i32])),
         ];
         named.extend(emb);
         let path = dir.join("model.safetensors");
-        Array::save_safetensors(named.iter().map(|(n, a)| (*n, a)), None, &path).unwrap();
+        save(&named, &path);
         path
     }
 }

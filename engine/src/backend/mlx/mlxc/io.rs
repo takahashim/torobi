@@ -182,7 +182,7 @@ impl Array {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mlxc::Dtype;
+    use crate::backend::mlx::mlxc::Dtype;
     use crate::runtime;
 
     fn run<R>(f: impl FnOnce() -> Result<R>) -> R {

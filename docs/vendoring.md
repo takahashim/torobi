@@ -182,6 +182,19 @@ because the MLX it is built against is provided as a system package
 
 ## The Linux patch, and how it went
 
+**2026-12-06 - the Linux pin is dropped.** `lib/torobi/mlx_prebuilt.json`
+no longer names a `linux-x86_64` archive: the Linux gem is the engine's
+own wgpu backend on Vulkan (docs/wgpu.md, Phase 6), which redistributes
+no MLX and needs no CUDA. The reasons, in the order they weighed: the
+machine this is developed on is an AMD iGPU that CUDA cannot reach; a
+CUDA MLX needs a card, a driver, cuDNN and OpenBLAS on the user's
+machine and NVIDIA's headers in the gem, where Vulkan needs a driver that
+every distribution ships; and the wgpu backend was held to MLX, to f64
+references and to PyTorch on whole models before the switch. An MLX CUDA
+build is still a source build with `TOROBI_MLX_PREFIX` pointed at a
+prefix you built yourself; nothing below about the patch is withdrawn, it
+is simply no longer on the path an install takes.
+
 **Gone on 2026-09-23**, with `mlx-rs` itself: the engine binds mlx-c
 (below), so there is no crate left to patch, and `[patch.crates-io]` came
 out of the workspace manifest. The exit written here was "a published
@@ -283,8 +296,7 @@ recorded in docs/plan.md section 15.75.
 | a constructor mlx-c could not serve | an `Array` holding an empty handle, which fails later in MLX's words | an error at the constructor, in MLX's words: constructors return `Result`, and an `Array` always holds an array |
 | data that does not fill the shape | a panic | an error |
 | reading a value (`item`, `as_slice`) | panics on failure (`item_cast`, `as_slice`) | returns `Result`; an empty array's slice is empty rather than a panic |
-| a closure panicking inside `value_and_grad` | caught, then resumed after the call | the same |
-| the closure's output vector | written into mlx-c's | the same, with mlx-c's own empty vector filled rather than overwritten |
+| a closure panicking inside `value_and_grad` | caught, then resumed after the call | the same, while the binding existed; the engine differentiates itself now and no closure crosses into MLX (docs/wgpu.md, Phase 4) |
 
 ## mlx-c, call by call
 
@@ -330,8 +342,8 @@ stream was set.
 | `random::key` | `mlx_random_key` | |
 | `random::split(key, n)` | `mlx_random_split_num`, then `take_axis` of index 0 and 1 on axis 0 | returns the first two of `n`, as `mlx-rs` does |
 | `random::normal::<T>` `random::uniform::<T>` `random::bernoulli` | `mlx_random_normal` `mlx_random_uniform` `mlx_random_bernoulli` | **the key is required by type** (`&Array`), where `mlx-rs` took an `Option` and drew from a clock-seeded global without one; `loc`, `scale` and the bounds are plain `f32`, and `p` is an array. Seed 42's draws are the ones `mlx-rs` drew, pinned in a test |
-| `transforms::eval` | `mlx_eval` over one vector | |
-| `transforms::value_and_grad_with_argnums` | `mlx_closure_new_func_payload`, `mlx_value_and_grad`, `mlx_closure_value_and_grad_apply` | the closure's own error wins over MLX's "non-zero value"; a panic resumes on the Rust side |
+| `mlxc::eval` | `mlx_eval` over one vector | |
+| (removed) `transforms::value_and_grad_with_argnums` | `mlx_closure_new_func_payload`, `mlx_value_and_grad`, `mlx_closure_value_and_grad_apply` | the engine differentiates itself (docs/wgpu.md 3.2); MLX's autodiff and the closure binding went at the end of wgpu's Phase 4 |
 | `Array::load_safetensors` | `mlx_load_safetensors` on the CPU stream, then `mlx_map_string_to_array_iterator_*` | refuses a missing file or another extension before MLX sees it, in `mlx-rs`'s words; the header's metadata is read and dropped |
 | `Array::save_safetensors` | `mlx_map_string_to_array_insert`, `mlx_map_string_to_string_insert`, `mlx_save_safetensors` | the maps are owned and freed on every path; a name with a NUL is an error |
 | `memory::active` `cache` `peak` `limit` `clear_cache` `reset_peak` `set_limit` | `mlx_get_active_memory` and its siblings | not in `mlx-rs`: the engine called `mlx-sys` for these, and now goes through the shim's handler |

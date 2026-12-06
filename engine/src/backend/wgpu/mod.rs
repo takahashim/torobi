@@ -1,0 +1,1381 @@
+//! wgpu as a backend: Vulkan on Linux, Metal on macOS, through one GPU
+//! API and kernels written in WGSL (docs/wgpu.md).
+//!
+//! What is here is the `Backend` surface: values, the host crossings, and
+//! the process's one device. The prims' arithmetic is in [`run`], the
+//! kernels' text in [`wgsl`], the device and its queue in [`device`], the
+//! buffers in [`pool`], and what is done on the host (16-bit floats,
+//! safetensors, quantization) in [`host`].
+//!
+//! A value is a buffer with a dtype, a shape, strides and an offset, so
+//! that a transpose or a slice is a view (docs/wgpu.md 3.4). A 16-bit
+//! dtype is held two to a word; everything computes in f32 and rounds on
+//! the way out (3.5).
+
+mod device;
+mod host;
+mod pool;
+mod run;
+mod wgsl;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{bail, Context, Result};
+
+use self::device::Gpu;
+use self::pool::Slab;
+use super::{Backend, Dtype, MemoryReport, Prim, Quantization, Quantized, Value};
+use crate::tensor::{Tensor, Values};
+
+/// The one GPU this process computes on.
+#[derive(Clone, Debug)]
+pub struct Wgpu(Arc<Gpu>);
+
+static GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
+
+fn gpu() -> Result<Arc<Gpu>> {
+    match GPU.get_or_init(|| Gpu::open().map_err(|e| format!("{e:#}"))) {
+        Ok(gpu) => Ok(Arc::clone(gpu)),
+        Err(why) => bail!("{why}"),
+    }
+}
+
+/// An array on the device: a buffer, read through a dtype, a shape,
+/// strides (in elements) and an offset (in elements).
+#[derive(Clone)]
+pub struct Val {
+    storage: Arc<Storage>,
+    dtype: Dtype,
+    shape: Vec<i32>,
+    strides: Vec<usize>,
+    offset: usize,
+}
+
+/// Where a value's words are. A tensor read from a file stays on the host
+/// until something on the device reads it, as MLX's lazy loading does: a
+/// weight that is only quantized, or never used, never takes device
+/// memory, and `open_budgeted` keeps the peak it promises.
+enum Storage {
+    Device(Slab),
+    Deferred {
+        words: Mutex<Option<Vec<u32>>>,
+        slab: OnceLock<Slab>,
+    },
+}
+
+fn numel(shape: &[i32]) -> usize {
+    shape.iter().map(|&d| d as usize).product()
+}
+
+fn contiguous_strides(shape: &[i32]) -> Vec<usize> {
+    let mut strides = vec![0usize; shape.len()];
+    let mut acc = 1usize;
+    for d in (0..shape.len()).rev() {
+        strides[d] = acc;
+        acc *= shape[d] as usize;
+    }
+    strides
+}
+
+impl Val {
+    /// A fresh contiguous value over `slab`.
+    fn new(slab: Slab, dtype: Dtype, shape: Vec<i32>) -> Val {
+        Val::over(Arc::new(Storage::Device(slab)), dtype, shape)
+    }
+
+    /// A contiguous value whose words wait on the host until read.
+    fn deferred(words: Vec<u32>, dtype: Dtype, shape: Vec<i32>) -> Val {
+        let storage = Storage::Deferred {
+            words: Mutex::new(Some(words)),
+            slab: OnceLock::new(),
+        };
+        Val::over(Arc::new(storage), dtype, shape)
+    }
+
+    fn over(storage: Arc<Storage>, dtype: Dtype, shape: Vec<i32>) -> Val {
+        let strides = contiguous_strides(&shape);
+        Val {
+            storage,
+            dtype,
+            shape,
+            strides,
+            offset: 0,
+        }
+    }
+
+    /// The buffer, uploaded now if it was waiting.
+    fn buffer(&self, gpu: &Arc<Gpu>) -> Result<&wgpu::Buffer> {
+        match &*self.storage {
+            Storage::Device(slab) => Ok(slab.buffer()),
+            Storage::Deferred { words, slab } => {
+                if let Some(slab) = slab.get() {
+                    return Ok(slab.buffer());
+                }
+                let taken = words
+                    .lock()
+                    .expect("the deferred words are not poisoned")
+                    .take()
+                    .context("a deferred value lost its words")?;
+                let fresh = gpu.pool.take((taken.len().max(1) * 4) as u64)?;
+                if !taken.is_empty() {
+                    gpu.write(fresh.buffer(), &host::bytes_of(&taken));
+                }
+                let _ = slab.set(fresh);
+                Ok(slab.get().expect("just set").buffer())
+            }
+        }
+    }
+
+    /// The words, if they are still on the host and this reads all of
+    /// them in order.
+    fn host_words(&self) -> Option<Vec<u32>> {
+        match &*self.storage {
+            Storage::Deferred { words, slab } if slab.get().is_none() && self.is_contiguous() => {
+                words
+                    .lock()
+                    .expect("the deferred words are not poisoned")
+                    .clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// Another reading of the same buffer.
+    fn view(&self, shape: Vec<i32>, strides: Vec<usize>, offset: usize) -> Val {
+        Val {
+            storage: Arc::clone(&self.storage),
+            dtype: self.dtype,
+            shape,
+            strides,
+            offset,
+        }
+    }
+
+    /// The same contiguous buffer under another shape of the same size.
+    fn with_shape(&self, shape: Vec<i32>) -> Val {
+        debug_assert!(self.is_contiguous());
+        Val::over(Arc::clone(&self.storage), self.dtype, shape)
+    }
+
+    /// Row-major from the start of the buffer. Axes of extent 1 may have
+    /// any stride and still count.
+    fn is_contiguous(&self) -> bool {
+        if self.offset != 0 {
+            return false;
+        }
+        let expected = contiguous_strides(&self.shape);
+        self.shape
+            .iter()
+            .zip(&self.strides)
+            .zip(&expected)
+            .all(|((&dim, &s), &e)| dim == 1 || s == e)
+    }
+}
+
+impl Val {
+    // Inherent as well as through `Value`, so code written against the
+    // MLX array (which has these as methods) reads the same here.
+    pub fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    pub fn shape(&self) -> &[i32] {
+        &self.shape
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn size(&self) -> usize {
+        numel(&self.shape)
+    }
+}
+
+impl Value for Val {
+    fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    fn shape(&self) -> &[i32] {
+        &self.shape
+    }
+
+    /// The bytes the value takes on the device, or would.
+    fn nbytes(&self) -> usize {
+        wgsl::words(self.dtype, numel(&self.shape)) * 4
+    }
+}
+
+impl std::fmt::Debug for Val {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Val({:?} {:?})", self.dtype, self.shape)
+    }
+}
+
+/// A value holding `words`, which are `shape`'s elements as `dtype` holds
+/// them.
+fn from_words(gpu: &Arc<Gpu>, dtype: Dtype, shape: &[i32], words: &[u32]) -> Result<Val> {
+    let needed = wgsl::words(dtype, numel(shape));
+    anyhow::ensure!(
+        words.len() == needed,
+        "{} words for a {dtype:?} of {shape:?}, which takes {needed}",
+        words.len()
+    );
+    let out = run::alloc(gpu, dtype, shape)?;
+    if !words.is_empty() {
+        gpu.write(out.buffer(gpu)?, &host::bytes_of(words));
+    }
+    Ok(out)
+}
+
+fn from_f32s(gpu: &Arc<Gpu>, dtype: Dtype, shape: &[i32], values: &[f32]) -> Result<Val> {
+    from_words(gpu, dtype, shape, &host::pack_f32(dtype, values)?)
+}
+
+/// The words of `value`, read back contiguous; from the host copy when
+/// the value has not been uploaded.
+fn words_of(gpu: &Arc<Gpu>, value: &Val) -> Result<Vec<u32>> {
+    if let Some(words) = value.host_words() {
+        return Ok(words);
+    }
+    let value = run::contiguous(gpu, value)?;
+    let bytes = gpu.read(
+        value.buffer(gpu)?,
+        (wgsl::words(value.dtype, value.size()) * 4) as u64,
+    )?;
+    Ok(host::words_of(&bytes))
+}
+
+impl Backend for Wgpu {
+    type Value = Val;
+
+    const NAME: &'static str = "wgpu";
+
+    fn open() -> Result<Self> {
+        Ok(Wgpu(gpu()?))
+    }
+
+    fn unavailable() -> Option<String> {
+        gpu().err().map(|e| format!("{e:#}"))
+    }
+
+    fn device() -> String {
+        match gpu() {
+            Ok(gpu) => gpu.describe(),
+            Err(_) => Self::NAME.to_string(),
+        }
+    }
+
+    fn run(&self, prim: &Prim, inputs: &[&Val]) -> Result<Val> {
+        run::apply(&self.0, prim, inputs).with_context(|| format!("{prim:?}"))
+    }
+
+    fn upload(&self, tensor: &Tensor) -> Result<Val> {
+        let words = match &tensor.values {
+            Values::F32(data) => host::pack_f32(Dtype::Float32, data)?,
+            Values::I32(data) => host::pack_i32(Dtype::Int32, data)?,
+        };
+        from_words(&self.0, tensor.dtype(), &tensor.shape, &words)
+    }
+
+    /// i32 stays i32; everything else comes back as the f32 numbers it
+    /// holds, as the MLX backend's does (a bf16 parameter is its numbers,
+    /// a u32 key is its two words, a bool is 0 or 1).
+    fn download(&self, value: &Val) -> Result<Tensor> {
+        let words = words_of(&self.0, value)?;
+        let values = host::unpack(value.dtype, &words, value.size())?;
+        Ok(Tensor {
+            shape: value.shape.clone(),
+            values,
+        })
+    }
+
+    fn sync<'a>(&self, values: impl IntoIterator<Item = &'a Val>) -> Result<()> {
+        // What is lazy here is a file's tensor, which waits on the host
+        // until read: making it real is uploading it. Everything else was
+        // made by what is recorded, and waiting for the queue finishes it.
+        for value in values {
+            value.buffer(&self.0)?;
+        }
+        self.0.wait()
+    }
+
+    /// MLX's layout for a key, two u32 words, so a checkpoint that holds
+    /// one reads the same either way; the draws from it differ (3.7).
+    fn random_key(&self, seed: u64) -> Result<Val> {
+        from_words(
+            &self.0,
+            Dtype::Uint32,
+            &[2],
+            &[(seed >> 32) as u32, seed as u32],
+        )
+    }
+
+    fn quantize(&self, w: &Val, quantization: Quantization) -> Result<Quantized<Val>> {
+        anyhow::ensure!(w.ndim() >= 2, "quantize wants a matrix, not {:?}", w.shape);
+        let k = *w.shape.last().unwrap() as usize;
+        let rows = w.size() / k.max(1);
+        let numbers = match self.download(w)?.values {
+            Values::F32(v) => v,
+            Values::I32(_) => bail!("quantize of an integer matrix"),
+        };
+        let packed = host::affine_quantize(&numbers, rows, k, quantization, w.dtype)?;
+        let mut wq_shape = w.shape.clone();
+        *wq_shape.last_mut().unwrap() = (k * quantization.bits as usize / 32) as i32;
+        let mut s_shape = w.shape.clone();
+        *s_shape.last_mut().unwrap() = (k / quantization.group_size as usize) as i32;
+        Ok(Quantized {
+            weight: from_words(&self.0, Dtype::Uint32, &wq_shape, &packed.weight)?,
+            scales: from_words(&self.0, w.dtype, &s_shape, &packed.scales)?,
+            biases: Some(from_words(&self.0, w.dtype, &s_shape, &packed.biases)?),
+        })
+    }
+
+    /// Lazy, as MLX's is: each tensor's words wait on the host until a
+    /// prim reads them, so a weight that is only quantized, or dropped,
+    /// never takes device memory.
+    fn load_safetensors(&self, path: &Path) -> Result<HashMap<String, Val>> {
+        let (tensors, _) = host::read_safetensors(path)?;
+        Ok(tensors
+            .into_iter()
+            .map(|(name, stored)| {
+                (
+                    name,
+                    Val::deferred(stored.words, stored.dtype, stored.shape),
+                )
+            })
+            .collect())
+    }
+
+    fn save_safetensors(
+        &self,
+        named: &[(&str, &Val)],
+        metadata: Option<&HashMap<String, String>>,
+        path: &Path,
+    ) -> Result<()> {
+        let words: Vec<Vec<u32>> = named
+            .iter()
+            .map(|(_, v)| words_of(&self.0, v))
+            .collect::<Result<_>>()?;
+        let entries: Vec<(&str, Dtype, &[i32], &[u32])> = named
+            .iter()
+            .zip(&words)
+            .map(|((name, v), w)| (*name, v.dtype, v.shape.as_slice(), w.as_slice()))
+            .collect();
+        host::write_safetensors(&entries, metadata, path)
+    }
+
+    fn memory(&self) -> Result<MemoryReport> {
+        Ok(self.0.pool.report())
+    }
+
+    fn clear_cache(&self) -> Result<()> {
+        self.0.submit();
+        self.0.pool.clear_cache();
+        Ok(())
+    }
+
+    fn set_memory_limit(&self, bytes: usize) -> Result<usize> {
+        Ok(self.0.pool.set_limit(bytes))
+    }
+
+    fn reset_peak(&self) -> Result<()> {
+        self.0.pool.reset_peak();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::testing::{backend, f32s, i32s, read};
+    use crate::backend::Ops;
+
+    #[test]
+    fn the_device_opens_and_says_what_it_is() {
+        let b = backend();
+        let said = <Wgpu as Backend>::device();
+        assert!(said.contains(':'), "{said}");
+        assert!(b.0.describe() == said);
+    }
+
+    #[test]
+    fn a_bf16_value_round_trips_through_the_device_rounded() {
+        let b = backend();
+        let x = f32s(&[1.0, 1.0 + 1.0 / 256.0, -2.5, 1.33725], &[4]);
+        let h = b.cast(&x, Dtype::Bfloat16).unwrap();
+        assert_eq!(h.dtype(), Dtype::Bfloat16);
+        let back = read(&h);
+        assert_eq!(back[0], 1.0);
+        assert_eq!(back[1], 1.0, "ties to even");
+        assert_eq!(back[2], -2.5);
+        assert!((back[3] - 1.3359375).abs() < 1e-6, "{}", back[3]);
+    }
+
+    /// The transcendentals a model's forward and backward lean on, against
+    /// f64. WGSL leaves their precision to the driver; what a training run
+    /// needs is a few ulp, and what this catches is a lowering that loses
+    /// digits (a tanh from exp, say, which cancels near zero).
+    #[test]
+    fn the_transcendentals_are_within_a_few_ulp_of_f64() {
+        let b = backend();
+        let xs: Vec<f32> = (0..2000).map(|i| -12.0 + i as f32 * 0.012).collect();
+        let tiny: Vec<f32> = (1..200).map(|i| i as f32 * 1e-4).collect();
+        let positive: Vec<f32> = xs.iter().map(|x| x.abs() + 1e-3).collect();
+        type Case<'a> = (&'a str, Prim, &'a [f32], fn(f64) -> f64);
+        let cases: Vec<Case> = vec![
+            ("exp", Prim::Exp, &xs, f64::exp),
+            ("log", Prim::Log, &positive, f64::ln),
+            ("sqrt", Prim::Sqrt, &positive, f64::sqrt),
+            ("rsqrt", Prim::Rsqrt, &positive, |x| 1.0 / x.sqrt()),
+            ("tanh", Prim::Tanh, &xs, f64::tanh),
+            ("tanh near 0", Prim::Tanh, &tiny, f64::tanh),
+            ("sigmoid", Prim::Sigmoid, &xs, |x| 1.0 / (1.0 + (-x).exp())),
+            ("erf", Prim::Erf, &xs, erf64),
+            ("erf near 0", Prim::Erf, &tiny, erf64),
+            ("gelu", Prim::Gelu, &xs, |x| {
+                0.5 * x * (1.0 + erf64(x / 2f64.sqrt()))
+            }),
+            ("gelu_tanh", Prim::GeluTanh, &xs, |x| {
+                0.5 * x * (1.0 + (0.797_884_560_802_865_4 * (x + 0.044715 * x * x * x)).tanh())
+            }),
+            ("sin", Prim::Sin, &xs, f64::sin),
+            ("cos", Prim::Cos, &xs, f64::cos),
+        ];
+        let mut worst = Vec::new();
+        for (name, prim, input, reference) in cases {
+            let x = f32s(input, &[input.len() as i32]);
+            let got = read(&b.run(&prim, &[&x]).unwrap());
+            let mut max_rel = 0.0f64;
+            for (x, y) in input.iter().zip(&got) {
+                let want = reference(*x as f64);
+                // Relative, down to an absolute 1e-7: gelu(-12) is -1e-32
+                // and a zero for it is right.
+                let scale = want.abs().max(1e-7);
+                max_rel = max_rel.max(((*y as f64) - want).abs() / scale);
+            }
+            eprintln!("{name:12} max relative error {max_rel:.3e}");
+            worst.push((name, max_rel));
+        }
+        // 1e-5 is about 80 ulp: generous for a driver's own exp or log, and
+        // far below what a lowering with cancellation loses.
+        for (name, max_rel) in worst {
+            assert!(max_rel < 1e-5, "{name}: {max_rel:.3e}");
+        }
+    }
+
+    /// erf in f64, by its Taylor series near zero and the continued
+    /// fraction of erfc beyond: good to 1e-15, which is all a reference needs.
+    fn erf64(x: f64) -> f64 {
+        if x.abs() < 2.5 {
+            let mut term = x;
+            let mut sum = x;
+            let x2 = x * x;
+            for n in 1..60 {
+                term *= -x2 / n as f64;
+                sum += term / (2 * n + 1) as f64;
+            }
+            sum * 2.0 / std::f64::consts::PI.sqrt()
+        } else {
+            let a = x.abs();
+            let mut f = 0.0;
+            for k in (1..60).rev() {
+                f = k as f64 / 2.0 / (a + f);
+            }
+            let erfc = (-a * a).exp() / (a + f) / std::f64::consts::PI.sqrt();
+            (1.0 - erfc) * x.signum()
+        }
+    }
+
+    /// Softmax over an axis that is not the last comes back in x's own
+    /// order: the axis moved last for the kernel, and the view that moves
+    /// it back is the inverse of that permutation, not a copy of it.
+    #[test]
+    fn softmax_over_a_leading_axis_comes_back_in_the_input_s_order() {
+        let b = backend();
+        let x = f32s(&[0., 1., 2., 3., 4., 5.], &[2, 3]);
+        let y = b.unary(Prim::Softmax { axis: 0 }, &x).unwrap();
+        assert_eq!(y.shape(), &[2, 3]);
+        let got = read(&y);
+        // Each column is a softmax of (v, v + 3).
+        let (lo, hi) = (1.0 / (1.0 + 3f32.exp()), 3f32.exp() / (1.0 + 3f32.exp()));
+        for (i, g) in got.iter().enumerate() {
+            let want = if i < 3 { lo } else { hi };
+            assert!(
+                (g - want).abs() < 1e-6,
+                "element {i}: {g} vs {want} (all {got:?})"
+            );
+        }
+        let x3 = f32s(
+            &(0..24).map(|i| i as f32 * 0.1).collect::<Vec<_>>(),
+            &[2, 3, 4],
+        );
+        let y3 = b.unary(Prim::Softmax { axis: 1 }, &x3).unwrap();
+        assert_eq!(y3.shape(), &[2, 3, 4]);
+        let sums = read(
+            &b.run(
+                &Prim::Sum {
+                    axes: Some(vec![1]),
+                    keepdims: false,
+                },
+                &[&y3],
+            )
+            .unwrap(),
+        );
+        assert!(sums.iter().all(|s| (s - 1.0).abs() < 1e-6), "{sums:?}");
+        let flat = read(&y3);
+        // Within a column (fixed batch and position), the entries rise with x.
+        assert!(flat[0] < flat[4] && flat[4] < flat[8]);
+    }
+
+    #[test]
+    fn a_slice_of_a_transpose_reads_through_its_strides() {
+        let b = backend();
+        let x = f32s(&[1., 2., 3., 4., 5., 6.], &[2, 3]);
+        let t = b.unary(Prim::Transpose(vec![1, 0]), &x).unwrap();
+        let s = b
+            .unary(
+                Prim::Slice {
+                    axis: 0,
+                    start: 1,
+                    length: 2,
+                },
+                &t,
+            )
+            .unwrap();
+        assert_eq!(s.shape(), &[2, 2]);
+        assert_eq!(read(&s), vec![2., 5., 3., 6.]);
+        let doubled = b.unary(Prim::MulScalar(2.0), &s).unwrap();
+        assert_eq!(read(&doubled), vec![4., 10., 6., 12.]);
+    }
+
+    #[test]
+    fn the_same_key_draws_the_same_numbers_and_a_split_key_others() {
+        let b = backend();
+        let key = b.random_key(7).unwrap();
+        let shape = vec![1000];
+        let first = read(
+            &b.run(
+                &Prim::Uniform {
+                    shape: shape.clone(),
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+                &[&key],
+            )
+            .unwrap(),
+        );
+        let again = read(
+            &b.run(
+                &Prim::Uniform {
+                    shape: shape.clone(),
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+                &[&key],
+            )
+            .unwrap(),
+        );
+        assert_eq!(first, again);
+        assert!(first.iter().all(|&u| (0.0..1.0).contains(&u)));
+        let mean = first.iter().sum::<f32>() / 1000.0;
+        assert!((mean - 0.5).abs() < 0.05, "{mean}");
+        let other = b.run(&Prim::SplitKey(1), &[&key]).unwrap();
+        let drawn = read(
+            &b.run(
+                &Prim::Uniform {
+                    shape,
+                    lower: 0.0,
+                    upper: 1.0,
+                },
+                &[&other],
+            )
+            .unwrap(),
+        );
+        assert_ne!(first, drawn);
+        let normal = read(
+            &b.run(
+                &Prim::Normal {
+                    shape: vec![4000],
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+                &[&key],
+            )
+            .unwrap(),
+        );
+        let m = normal.iter().sum::<f32>() / 4000.0;
+        let v = normal.iter().map(|z| (z - m) * (z - m)).sum::<f32>() / 4000.0;
+        assert!(
+            m.abs() < 0.1 && (v - 1.0).abs() < 0.15,
+            "mean {m} variance {v}"
+        );
+    }
+
+    #[test]
+    fn a_large_matmul_agrees_with_the_host() {
+        let b = backend();
+        let (m, k, n) = (70, 130, 67);
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6)
+            .collect();
+        let w: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 5) % 11) as f32 * 0.1 - 0.5)
+            .collect();
+        let got = read(
+            &b.matmul(
+                &f32s(&a, &[m as i32, k as i32]),
+                &f32s(&w, &[k as i32, n as i32]),
+            )
+            .unwrap(),
+        );
+        for i in 0..m {
+            for j in 0..n {
+                let want: f32 = (0..k).map(|t| a[i * k + t] * w[t * n + j]).sum();
+                assert!(
+                    (got[i * n + j] - want).abs() < 1e-3,
+                    "({i}, {j}): {} vs {want}",
+                    got[i * n + j]
+                );
+            }
+        }
+        // The transposed readings, through a batch broadcast.
+        let at = f32s(&a, &[m as i32, k as i32]);
+        let wt = b
+            .unary(
+                Prim::Transpose(vec![1, 0]),
+                &f32s(&w, &[k as i32, n as i32]),
+            )
+            .unwrap();
+        let wt = b
+            .unary(Prim::Reshape(vec![1, n as i32, k as i32]), &wt)
+            .unwrap();
+        let again = read(
+            &b.binary(
+                Prim::Matmul {
+                    ta: false,
+                    tb: true,
+                },
+                &at,
+                &wt,
+            )
+            .unwrap(),
+        );
+        assert_eq!(again.len(), got.len());
+        assert!(again.iter().zip(&got).all(|(x, y)| (x - y).abs() < 1e-4));
+    }
+
+    /// GEMM throughput at the training shapes of docs/wgpu.md Phase 0 / 5,
+    /// printed as GFLOPS: `cargo test ... -- --ignored --nocapture gemm`.
+    /// Not an assertion: the number is for the record in docs/wgpu.md 9.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn gemm_throughput_at_training_shapes() {
+        let b = backend();
+        let normal = |seed: u64, shape: &[i32]| {
+            let key = b.random_key(seed).unwrap();
+            b.run(
+                &Prim::Normal {
+                    shape: shape.to_vec(),
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+                &[&key],
+            )
+            .unwrap()
+        };
+        let shapes = [
+            (512, 896, 896),
+            (512, 896, 4864),
+            (512, 4864, 896),
+            (2048, 896, 896),
+            (2048, 896, 4864),
+            (2048, 4864, 896),
+            (4096, 896, 896),
+            (1024, 896, 151936),
+        ];
+        for (m, k, n) in shapes {
+            for (ta, tb) in [(false, false), (true, false), (false, true)] {
+                // A transposed operand is a view of a contiguous array of the
+                // other shape, which the kernel reads through its flags.
+                let x = if ta {
+                    b.unary(Prim::Transpose(vec![1, 0]), &normal(1, &[k, m]))
+                        .unwrap()
+                } else {
+                    normal(1, &[m, k])
+                };
+                let y = if tb {
+                    b.unary(Prim::Transpose(vec![1, 0]), &normal(2, &[n, k]))
+                        .unwrap()
+                } else {
+                    normal(2, &[k, n])
+                };
+                let run = |reps: usize| {
+                    let started = std::time::Instant::now();
+                    let mut last = None;
+                    for _ in 0..reps {
+                        last = Some(
+                            b.binary(
+                                Prim::Matmul {
+                                    ta: false,
+                                    tb: false,
+                                },
+                                &x,
+                                &y,
+                            )
+                            .unwrap(),
+                        );
+                    }
+                    b.sync(last.iter()).unwrap();
+                    started.elapsed().as_secs_f64()
+                };
+                run(1);
+                let reps = if (m as f64) * (k as f64) * (n as f64) > 1e11 {
+                    2
+                } else {
+                    5
+                };
+                let seconds = run(reps) / reps as f64;
+                let gflops = 2.0 * m as f64 * k as f64 * n as f64 / seconds / 1e9;
+                let layout = match (ta, tb) {
+                    (false, false) => "NN",
+                    (true, false) => "TN",
+                    _ => "NT",
+                };
+                eprintln!(
+                    "gemm {layout} M {m:>6} K {k:>5} N {n:>6}: {:8.2} ms {gflops:8.1} GFLOPS",
+                    seconds * 1e3
+                );
+            }
+        }
+    }
+
+    /// A small deterministic generator for the fuzz tests: shapes and data
+    /// that nobody chose, so the edges nobody thought of are visited.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn range(&mut self, lo: usize, hi: usize) -> usize {
+            lo + self.below(hi - lo + 1)
+        }
+        fn f32s(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| ((self.next() % 20001) as f32 / 10000.0 - 1.0) * scale).collect()
+        }
+    }
+
+    /// The host's GEMM: `[batch, m, k] @ [batch, k, n]`, both contiguous.
+    fn host_matmul(a: &[f32], w: &[f32], batch: usize, m: usize, k: usize, n: usize) -> Vec<f32> {
+        let mut out = vec![0f32; batch * m * n];
+        for bi in 0..batch {
+            for i in 0..m {
+                for j in 0..n {
+                    let mut acc = 0f32;
+                    for t in 0..k {
+                        acc += a[bi * m * k + i * k + t] * w[bi * k * n + t * n + j];
+                    }
+                    out[bi * m * n + i * n + j] = acc;
+                }
+            }
+        }
+        out
+    }
+
+    /// Every GEMM kernel at shapes nobody picked: m, n, k from 1 to a few
+    /// hundred (below a tile, across tile edges, over the 24-tile line that
+    /// chooses the 128 × 128 kernel), each layout by transposed views, a
+    /// batch that broadcasts or folds, and bf16 operands for the matrix
+    /// cores. Against the host, to f32's grain for f32 and to the operands'
+    /// grain for bf16. A rank-8 adapter's thin shapes were not in any test
+    /// until a training run found them (docs/wgpu.md Phase 5).
+    #[test]
+    fn the_gemm_agrees_with_the_host_at_random_shapes() {
+        let b = backend();
+        let mut rng = Lcg(20_261_206);
+        for round in 0..40 {
+            // Small, thin and tile-sized shapes in turn; big enough for
+            // the host reference to stay quick in a debug build.
+            let (m, k, n) = match round % 4 {
+                0 => (rng.range(1, 40), rng.range(1, 40), rng.range(1, 40)),
+                1 => (rng.range(1, 300), rng.range(1, 9), rng.range(1, 300)),
+                2 => (rng.range(100, 400), rng.range(1, 200), rng.range(100, 400)),
+                _ => (rng.range(1, 9), rng.range(100, 500), rng.range(100, 700)),
+            };
+            let batch = if round % 5 == 0 { rng.range(2, 3) } else { 1 };
+            let a = rng.f32s(batch * m * k, 1.0);
+            let w = rng.f32s(k * n, 1.0);
+            let w_batched: Vec<f32> = (0..batch).flat_map(|_| w.iter().copied()).collect();
+            let want = host_matmul(&a, &w_batched, batch, m, k, n);
+            let scale = want.iter().fold(0f32, |s, v| s.max(v.abs())).max(1e-6);
+            let shape_a: Vec<i32> = if batch > 1 { vec![batch as i32, m as i32, k as i32] } else { vec![m as i32, k as i32] };
+            let a_v = f32s(&a, &shape_a);
+            let w_v = f32s(&w, &[k as i32, n as i32]);
+            let what = format!("round {round}: [{batch}×]{m}×{k}×{n}");
+            let check = |layout: &str, got: &Val, tolerance: f32| {
+                let got = read(got);
+                assert_eq!(got.len(), want.len(), "{what} {layout}");
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tolerance * scale,
+                        "{what} {layout}: element {i}: {g} vs {w} (scale {scale})"
+                    );
+                }
+            };
+            // Transposed views: the kernel reads them through its flags.
+            let t = |v: &Val| {
+                let n = v.ndim() as i32;
+                let mut axes: Vec<i32> = (0..n).collect();
+                axes.swap((n - 1) as usize, (n - 2) as usize);
+                b.unary(Prim::Transpose(axes), v).unwrap()
+            };
+            let at = t(&b.unary(Prim::AddScalar(0.0), &t(&a_v)).unwrap());
+            let wt = t(&b.unary(Prim::AddScalar(0.0), &t(&w_v)).unwrap());
+            check("NN", &b.matmul(&a_v, &w_v).unwrap(), 2e-5);
+            check("TN", &b.matmul(&at, &w_v).unwrap(), 2e-5);
+            check("NT", &b.matmul(&a_v, &wt).unwrap(), 2e-5);
+            check("TT", &b.matmul(&at, &wt).unwrap(), 2e-5);
+            if b.0.coop {
+                let half = |v: &Val| b.cast(v, Dtype::Bfloat16).unwrap();
+                let wide = |v: &Val| b.cast(v, Dtype::Float32).unwrap();
+                // bf16 operands against the f32 product of the same rounded operands.
+                let (a16, w16) = (half(&a_v), half(&w_v));
+                let want16 = read(&b.matmul(&wide(&a16), &wide(&w16)).unwrap());
+                let got = read(&wide(&b.matmul(&a16, &w16).unwrap()));
+                for (i, (g, w)) in got.iter().zip(&want16).enumerate() {
+                    assert!((g - w).abs() <= 1e-2 * scale, "{what} bf16 NN: element {i}: {g} vs {w}");
+                }
+                let got = read(&wide(&b.matmul(&half(&at), &half(&wt)).unwrap()));
+                for (i, (g, w)) in got.iter().zip(&want16).enumerate() {
+                    assert!((g - w).abs() <= 1e-2 * scale, "{what} bf16 TT: element {i}: {g} vs {w}");
+                }
+            }
+        }
+    }
+
+    /// Reductions and softmax at random shapes and axes, over contiguous
+    /// inputs and over transposed views of them, against the host.
+    #[test]
+    fn reductions_and_softmax_agree_with_the_host_at_random_shapes() {
+        let b = backend();
+        let mut rng = Lcg(20261206);
+        for round in 0..60 {
+            let ndim = rng.range(1, 4);
+            let shape: Vec<usize> = (0..ndim).map(|_| rng.range(1, if ndim > 2 { 24 } else { 300 })).collect();
+            let n: usize = shape.iter().product();
+            let data = rng.f32s(n, if round % 3 == 0 { 50.0 } else { 1.0 });
+            let shape_i: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+            let x = f32s(&data, &shape_i);
+            // A transposed view of a transposed copy reads the same numbers
+            // through strides.
+            let strided = if ndim >= 2 {
+                let mut axes: Vec<i32> = (0..ndim as i32).collect();
+                axes.swap(ndim - 1, rng.below(ndim));
+                let moved = b.unary(Prim::AddScalar(0.0), &b.unary(Prim::Transpose(axes.clone()), &x).unwrap()).unwrap();
+                let mut inverse = vec![0i32; ndim];
+                for (i, &a) in axes.iter().enumerate() {
+                    inverse[a as usize] = i as i32;
+                }
+                Some(b.unary(Prim::Transpose(inverse), &moved).unwrap())
+            } else {
+                None
+            };
+            let axis = rng.below(ndim);
+            let strides: Vec<usize> = (0..ndim).map(|d| shape[d + 1..].iter().product()).collect();
+            // Host: for each output position, the elements along `axis`.
+            let outer: usize = n / shape[axis];
+            let lines: Vec<Vec<f32>> = (0..outer)
+                .map(|o| {
+                    // o enumerates the positions with `axis` removed.
+                    let mut rem = o;
+                    let mut base = 0;
+                    for d in (0..ndim).rev() {
+                        if d == axis {
+                            continue;
+                        }
+                        let c = rem % shape[d];
+                        rem /= shape[d];
+                        base += c * strides[d];
+                    }
+                    (0..shape[axis]).map(|i| data[base + i * strides[axis]]).collect()
+                })
+                .collect();
+            let want_sum: Vec<f32> = lines.iter().map(|l| l.iter().sum()).collect();
+            let want_max: Vec<f32> = lines.iter().map(|l| l.iter().cloned().fold(f32::NEG_INFINITY, f32::max)).collect();
+            let want_softmax: Vec<f32> = {
+                let mut out = vec![0f32; n];
+                for (o, l) in lines.iter().enumerate() {
+                    let mx = want_max[o];
+                    let e: Vec<f32> = l.iter().map(|v| (v - mx).exp()).collect();
+                    let z: f32 = e.iter().sum();
+                    let mut rem = o;
+                    let mut base = 0;
+                    for d in (0..ndim).rev() {
+                        if d == axis {
+                            continue;
+                        }
+                        let c = rem % shape[d];
+                        rem /= shape[d];
+                        base += c * strides[d];
+                    }
+                    for (i, v) in e.iter().enumerate() {
+                        out[base + i * strides[axis]] = v / z;
+                    }
+                }
+                out
+            };
+            let what = format!("round {round}: {shape:?} axis {axis}");
+            let close = |name: &str, got: &[f32], want: &[f32], tolerance: f32| {
+                assert_eq!(got.len(), want.len(), "{what} {name}");
+                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                    let allowed = tolerance * w.abs().max(1.0);
+                    assert!((g - w).abs() <= allowed, "{what} {name}: element {i}: {g} vs {w}");
+                }
+            };
+            for (which, input) in [("contiguous", Some(&x)), ("strided", strided.as_ref())] {
+                let Some(input) = input else { continue };
+                let sum = b.run(&Prim::Sum { axes: Some(vec![axis as i32]), keepdims: false }, &[input]).unwrap();
+                close(&format!("{which} sum"), &read(&sum), &want_sum, 1e-4 * shape[axis] as f32);
+                let max = b.run(&Prim::Max { axes: Some(vec![axis as i32]), keepdims: false }, &[input]).unwrap();
+                close(&format!("{which} max"), &read(&max), &want_max, 0.0);
+                let soft = b.unary(Prim::Softmax { axis: axis as i32 }, input).unwrap();
+                assert_eq!(soft.shape(), &shape_i[..], "{what} {which} softmax shape");
+                close(&format!("{which} softmax"), &read(&soft), &want_softmax, 1e-5);
+            }
+        }
+    }
+
+    /// A few very long rows (a gradient norm's sum over a whole weight)
+    /// are reduced by many workgroups and finished by one; the sum, the
+    /// mean (which divides by the whole row, not the partials) and the
+    /// max agree with the host, and so does the longest row by itself.
+    #[test]
+    fn long_rows_are_reduced_in_parts_and_agree_with_the_host() {
+        let b = backend();
+        let mut rng = Lcg(7);
+        for shape in [vec![3usize, 100_003], vec![1, 1_000_001], vec![5, 65_536]] {
+            let n: usize = shape.iter().product();
+            let data = rng.f32s(n, 1.0);
+            let shape_i: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+            let x = f32s(&data, &shape_i);
+            let r = shape[1];
+            let rows: Vec<&[f32]> = data.chunks(r).collect();
+            let want_sum: Vec<f32> = rows.iter().map(|l| l.iter().map(|&v| v as f64).sum::<f64>() as f32).collect();
+            let want_mean: Vec<f32> = want_sum.iter().map(|s| s / r as f32).collect();
+            let want_max: Vec<f32> = rows.iter().map(|l| l.iter().cloned().fold(f32::NEG_INFINITY, f32::max)).collect();
+            let sum = b.run(&Prim::Sum { axes: Some(vec![1]), keepdims: false }, &[&x]).unwrap();
+            let mean = b.run(&Prim::Mean { axes: Some(vec![1]), keepdims: false }, &[&x]).unwrap();
+            let max = b.run(&Prim::Max { axes: Some(vec![1]), keepdims: false }, &[&x]).unwrap();
+            for (name, got, want, tolerance) in [
+                ("sum", read(&sum), &want_sum, 1e-3 * (r as f32).sqrt()),
+                ("mean", read(&mean), &want_mean, 1e-5),
+                ("max", read(&max), &want_max, 0.0),
+            ] {
+                assert_eq!(got.len(), want.len(), "{shape:?} {name}");
+                for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                    assert!((g - w).abs() <= tolerance * w.abs().max(1.0), "{shape:?} {name} row {i}: {g} vs {w}");
+                }
+            }
+            // The whole tensor at once: one row of everything.
+            let all = b.run(&Prim::Sum { axes: None, keepdims: false }, &[&x]).unwrap();
+            let want: f32 = want_sum.iter().map(|&v| v as f64).sum::<f64>() as f32;
+            let got = read(&all)[0];
+            assert!((got - want).abs() <= 1e-3 * (n as f32).sqrt() * want.abs().max(1.0), "{shape:?} all: {got} vs {want}");
+        }
+    }
+
+    /// The register-tiled GEMM, in every layout and with a batch folded
+    /// into the rows, against the host: shapes that do not divide the
+    /// tile, so every edge guard is exercised.
+    #[test]
+    fn the_tiled_gemm_agrees_with_the_host_in_every_layout() {
+        let b = backend();
+        // Edge tiles with an unaligned K (the checked loads), then whole
+        // aligned tiles (the vector loads).
+        for (m, k, n) in [(300, 70, 1100), (384, 64, 1152)] {
+        let a: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 7) % 13) as f32 * 0.1 - 0.6)
+            .collect();
+        let w: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 5) % 11) as f32 * 0.1 - 0.5)
+            .collect();
+        let want: Vec<f32> = (0..m)
+            .flat_map(|i| (0..n).map(move |j| (i, j)))
+            .map(|(i, j)| (0..k).map(|t| a[i * k + t] * w[t * n + j]).sum())
+            .collect();
+        let check = |what: &str, got: &[f32]| {
+            assert_eq!(got.len(), want.len(), "{what}");
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!((g - w).abs() < 1e-3, "{what}: element {i}: {g} vs {w}");
+            }
+        };
+        let (a_mk, w_kn) = (
+            f32s(&a, &[m as i32, k as i32]),
+            f32s(&w, &[k as i32, n as i32]),
+        );
+        // The transposed operands are contiguous arrays of the other shape.
+        let at: Vec<f32> = (0..k * m).map(|i| a[(i % m) * k + i / m]).collect();
+        let wt: Vec<f32> = (0..n * k).map(|i| w[(i % k) * n + i / k]).collect();
+        let a_km = f32s(&at, &[k as i32, m as i32]);
+        let w_nk = f32s(&wt, &[n as i32, k as i32]);
+        check(
+            "NN",
+            &read(
+                &b.binary(
+                    Prim::Matmul {
+                        ta: false,
+                        tb: false,
+                    },
+                    &a_mk,
+                    &w_kn,
+                )
+                .unwrap(),
+            ),
+        );
+        check(
+            "TN",
+            &read(
+                &b.binary(
+                    Prim::Matmul {
+                        ta: true,
+                        tb: false,
+                    },
+                    &a_km,
+                    &w_kn,
+                )
+                .unwrap(),
+            ),
+        );
+        check(
+            "NT",
+            &read(
+                &b.binary(
+                    Prim::Matmul {
+                        ta: false,
+                        tb: true,
+                    },
+                    &a_mk,
+                    &w_nk,
+                )
+                .unwrap(),
+            ),
+        );
+        check(
+            "TT",
+            &read(
+                &b.binary(Prim::Matmul { ta: true, tb: true }, &a_km, &w_nk)
+                    .unwrap(),
+            ),
+        );
+        // A batch of 3 against one weight: folded into one GEMM of 3m rows.
+        let batched = b
+            .unary(Prim::Reshape(vec![3, (m / 3) as i32, k as i32]), &a_mk)
+            .unwrap();
+        let out = b
+            .binary(
+                Prim::Matmul {
+                    ta: false,
+                    tb: false,
+                },
+                &batched,
+                &w_kn,
+            )
+            .unwrap();
+        assert_eq!(out.shape(), &[3, (m / 3) as i32, n as i32]);
+        check("folded batch", &read(&out));
+        }
+    }
+
+    /// A gradient flowing back through a bf16 model is small: the loss is a
+    /// mean, so a logit's gradient is 1e-3 / tokens and a deep layer's
+    /// smaller still, below f16's normal range (6e-5) and down to its
+    /// subnormals (6e-8). The matrix cores take f16 operands, so the kernel
+    /// must scale such a row up before staging it and down after, or the
+    /// product is of zeros (found 2026-12-06: a bf16 LoRA learned at a third
+    /// of the f32 rate).
+    #[test]
+    fn the_cooperative_gemm_keeps_operands_below_f16s_range() {
+        let b = backend();
+        if !b.0.coop {
+            eprintln!("no cooperative matrices here; skipped");
+            return;
+        }
+        let normal = |seed: u64, shape: &[i32], scale: f32| {
+            let key = b.random_key(seed).unwrap();
+            b.run(
+                &Prim::Normal {
+                    shape: shape.to_vec(),
+                    loc: 0.0,
+                    scale,
+                },
+                &[&key],
+            )
+            .unwrap()
+        };
+        let half = |v: &Val| b.cast(v, Dtype::Bfloat16).unwrap();
+        for (m, k, n, sa, sw) in [
+            (384, 256, 1152, 1e-7, 1.0),
+            (384, 256, 1152, 1.0, 1e-7),
+            (300, 200, 1100, 1e-9, 3e-2),
+            (1023, 8, 896, 2e-6, 1.0),
+        ] {
+            let (a32, w32) = (normal(1, &[m, k], sa), normal(2, &[k, n], sw));
+            let (a16, w16) = (half(&a32), half(&w32));
+            let want = read(
+                &b.matmul(
+                    &b.cast(&a16, Dtype::Float32).unwrap(),
+                    &b.cast(&w16, Dtype::Float32).unwrap(),
+                )
+                .unwrap(),
+            );
+            let scale = want.iter().fold(0f32, |s, w| s.max(w.abs()));
+            let check = |what: &str, got: &Val| {
+                let got = read(&b.cast(got, Dtype::Float32).unwrap());
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(g, w)| (g - w).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst <= 1e-2 * scale,
+                    "{what} ({m}x{k}x{n}, a {sa:e}, w {sw:e}): worst |Δ| {worst} against a scale of {scale}"
+                );
+            };
+            check("NN", &b.matmul(&a16, &w16).unwrap());
+            let at = b
+                .unary(Prim::Transpose(vec![1, 0]), &half(&b.unary(Prim::Transpose(vec![1, 0]), &a32).unwrap()))
+                .unwrap();
+            let wt = b
+                .unary(Prim::Transpose(vec![1, 0]), &half(&b.unary(Prim::Transpose(vec![1, 0]), &w32).unwrap()))
+                .unwrap();
+            check("TN", &b.matmul(&at, &w16).unwrap());
+            check("NT", &b.matmul(&a16, &wt).unwrap());
+        }
+    }
+
+    /// The matrix-core GEMM against the f32 one, in every layout and with
+    /// a folded batch: its operands are f16, so to f16's grain of the
+    /// operands (2^-11 relative, summed over K with random signs). Skipped
+    /// where the device has no matrix cores (lavapipe).
+    #[test]
+    fn the_cooperative_gemm_agrees_with_the_f32_one() {
+        let b = backend();
+        if !b.0.coop {
+            eprintln!("skipped: {} has no cooperative matrices", b.0.info.name);
+            return;
+        }
+        let normal = |seed: u64, shape: &[i32]| {
+            let key = b.random_key(seed).unwrap();
+            b.run(
+                &Prim::Normal {
+                    shape: shape.to_vec(),
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+                &[&key],
+            )
+            .unwrap()
+        };
+        // Two problems: one with edge tiles and an unaligned K (the checked
+        // loads), one of whole aligned tiles (the vector loads).
+        for (m, k, n) in [(300, 200, 1100), (384, 256, 1152), (1023, 8, 896), (897, 1024, 8), (9, 1024, 896), (39, 8, 39)] {
+            let a32 = normal(1, &[m, k]);
+            let w32 = normal(2, &[k, n]);
+            let want = read(&b.matmul(&a32, &w32).unwrap());
+            // The same numbers as bf16 take the matrix cores; what f16 rounding
+            // of the operands costs is bounded by the operands' own grain.
+            let check = |what: &str, got: &[f32]| {
+                assert_eq!(got.len(), want.len(), "{what}");
+                let scale = want.iter().fold(0f32, |s, w| s.max(w.abs()));
+                let worst = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(g, w)| (g - w).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    worst <= 2e-2 * scale,
+                    "{what}: worst |Δ| {worst} against a scale of {scale}"
+                );
+            };
+            let half = |v: &Val| b.cast(v, Dtype::Bfloat16).unwrap();
+            let (a16, w16) = (half(&a32), half(&w32));
+            let want_bf16 = read(
+                &b.cast(
+                    &b.matmul(
+                        &b.cast(&a16, Dtype::Float32).unwrap(),
+                        &b.cast(&w16, Dtype::Float32).unwrap(),
+                    )
+                    .unwrap(),
+                    Dtype::Float32,
+                )
+                .unwrap(),
+            );
+            let got = read(
+                &b.cast(&b.matmul(&a16, &w16).unwrap(), Dtype::Float32)
+                    .unwrap(),
+            );
+            // Against the f32 product of the same bf16 operands: only the f16
+            // staging and the accumulation order differ, both below bf16's grain
+            // of the result.
+            let scale = want_bf16.iter().fold(0f32, |s, w| s.max(w.abs()));
+            let worst = got
+                .iter()
+                .zip(&want_bf16)
+                .map(|(g, w)| (g - w).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst <= 1e-2 * scale,
+                "bf16 NN: worst |Δ| {worst} against a scale of {scale}"
+            );
+            check("bf16 NN vs f32", &got);
+            let at = b
+                .unary(
+                    Prim::Transpose(vec![1, 0]),
+                    &half(&b.unary(Prim::Transpose(vec![1, 0]), &a32).unwrap()),
+                )
+                .unwrap();
+            let wt = b
+                .unary(
+                    Prim::Transpose(vec![1, 0]),
+                    &half(&b.unary(Prim::Transpose(vec![1, 0]), &w32).unwrap()),
+                )
+                .unwrap();
+            check(
+                "bf16 TN",
+                &read(
+                    &b.cast(&b.matmul(&at, &w16).unwrap(), Dtype::Float32)
+                        .unwrap(),
+                ),
+            );
+            check(
+                "bf16 NT",
+                &read(
+                    &b.cast(&b.matmul(&a16, &wt).unwrap(), Dtype::Float32)
+                        .unwrap(),
+                ),
+            );
+            check(
+                "bf16 TT",
+                &read(
+                    &b.cast(&b.matmul(&at, &wt).unwrap(), Dtype::Float32)
+                        .unwrap(),
+                ),
+            );
+            let batched = b
+                .unary(Prim::Reshape(vec![3, (m / 3), k]), &a16)
+                .unwrap();
+            check(
+                "bf16 folded batch",
+                &read(
+                    &b.cast(&b.matmul(&batched, &w16).unwrap(), Dtype::Float32)
+                        .unwrap(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_add_sums_repeated_ids_in_order() {
+        let b = backend();
+        let table = f32s(&[0.0; 6], &[3, 2]);
+        let ids = i32s(&[2, 0, 2], &[3]);
+        let g = f32s(&[1., 2., 3., 4., 5., 6.], &[3, 2]);
+        let out = read(
+            &b.run(&Prim::ScatterAdd { axis: 0 }, &[&table, &ids, &g])
+                .unwrap(),
+        );
+        assert_eq!(out, vec![3., 4., 0., 0., 6., 8.]);
+    }
+
+    #[test]
+    fn a_buffer_past_a_gibibyte_is_placed_and_filled() {
+        let b = backend();
+        let n = 300_000_000i32; // 1.2 GB of f32
+        if (n as u64 * 4) > b.0.limits.max_storage_buffer_binding_size {
+            eprintln!(
+                "skipped: this adapter binds at most {} bytes",
+                b.0.limits.max_storage_buffer_binding_size
+            );
+            return;
+        }
+        let ones = b
+            .run(
+                &Prim::Ones {
+                    shape: vec![n],
+                    dtype: Dtype::Float32,
+                },
+                &[],
+            )
+            .unwrap();
+        let total = b.item(&b.sum_all(&ones).unwrap()).unwrap();
+        assert!((total - n as f32).abs() / (n as f32) < 1e-6, "{total}");
+    }
+}
+
+#[cfg(test)]
+mod precision_probe {
+    //! Not a test of correctness: a measurement of how far the GEMM's f32
+    //! accumulation is from f64, beside two host orders. Run with
+    //! `cargo test --features wgpu precision_probe -- --nocapture --ignored`.
+    use crate::backend::testing::{backend, f32s, read};
+    use crate::backend::Ops;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn normal(&mut self) -> f64 {
+            let (u, v) = (self.next().max(1e-300), self.next());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        }
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_error_against_f64() {
+        let b = backend();
+        for (m, k, n, massive) in [(1024, 896, 896, true), (1024, 896, 896, false), (1024, 4864, 896, true)] {
+            let mut rng = Lcg(7);
+            let mut a: Vec<f32> = (0..m * k).map(|_| rng.normal() as f32).collect();
+            if massive {
+                // Qwen-like rows: a few channels hundreds of times the rest.
+                for row in 0..m {
+                    for c in [3usize, 171, 509] {
+                        a[row * k + c] *= 300.0;
+                    }
+                }
+            }
+            let w: Vec<f32> = (0..k * n).map(|_| (rng.normal() * 0.02) as f32).collect();
+            let got = read(&b.matmul(&f32s(&a, &[m as i32, k as i32]), &f32s(&w, &[k as i32, n as i32])).unwrap());
+            let (mut e_gpu, mut e_seq, mut e_pair) = (vec![], vec![], vec![]);
+            let mut rng2 = Lcg(11);
+            for _ in 0..4000 {
+                let i = (rng2.next() * m as f64) as usize;
+                let j = (rng2.next() * n as f64) as usize;
+                let exact: f64 = (0..k).map(|t| a[i * k + t] as f64 * w[t * n + j] as f64).sum();
+                let seq = (0..k).fold(0f32, |s, t| s + a[i * k + t] * w[t * n + j]);
+                // Pairwise over blocks of 32, as a vectorised host dot would.
+                let pair = (0..k).step_by(32).map(|s0| (s0..(s0 + 32).min(k)).fold(0f32, |s, t| s + a[i * k + t] * w[t * n + j])).fold(0f32, |s, p| s + p);
+                let scale = exact.abs().max(1e-30);
+                e_gpu.push((got[i * n + j] as f64 - exact).abs() / scale);
+                e_seq.push((seq as f64 - exact).abs() / scale);
+                e_pair.push((pair as f64 - exact).abs() / scale);
+            }
+            println!("m={m} k={k} n={n} massive={massive}: median relative error  wgpu {:.2e}  host sequential {:.2e}  host pairwise(32) {:.2e}", median(e_gpu), median(e_seq), median(e_pair));
+        }
+    }
+}

@@ -585,8 +585,8 @@ RubyGems をチャネルとする。プラットフォームごとの platform g
 | artifact | backend | 利用者側の前提 |
 | --- | --- | --- |
 | `torobi-<ver>-arm64-darwin.gem` | Metal | Apple Silicon |
-| `torobi-<ver>-x86_64-linux.gem` | CUDA 12 | NVIDIA driver、CUDA runtime(`cudart` / `cublasLt` / `cufft` / `nvrtc`)、cuDNN 9、OpenBLAS、CUDA toolkit のヘッダ(JIT 用) |
-| `torobi-<ver>.gem`(source) | 任意 | Rust toolchain(Linux は CUDA toolkit / cuDNN / OpenBLAS も) |
+| `torobi-<ver>-x86_64-linux.gem` | wgpu(Vulkan) | Vulkan のドライバ(Mesa の RADV / ANV、NVIDIA は公式ドライバ。NVIDIA は未実測、docs/wgpu.md Phase 6) |
+| `torobi-<ver>.gem`(source) | 任意 | Rust toolchain(Linux は Vulkan のドライバ。MLX CUDA の source build は `TOROBI_MLX_PREFIX` を立てた時だけ) |
 
 - ネイティブ拡張は Ruby の ABI ごとに違う。**fat gem にする**: 3.3 / 3.4 / 4.0 の ABI を
   1 gem に同梱し(`lib/torobi/<abi>/torobi.bundle`)、`lib/torobi.rb` が require 時に選ぶ。
@@ -594,14 +594,12 @@ RubyGems をチャネルとする。プラットフォームごとの platform g
   (`.github/workflows/release.yml`、cross-compile はしない)。
 - **macOS**: `mlx.metallib`(Metal カーネル、129 MB)を初回利用時に cache へ取得し、
   `mlx_metal_set_metallib_path` で MLX に場所を教える(§11.4)。
-- **Linux**: Metal の metallib は要らない。CUDA カーネルは MLX のビルドに含まれ、`nvrtc` で
-  JIT されるが、その JIT は NVIDIA のヘッダ(`cccl` / `cute` / `cutlass`)を実行時に要する。
-  MLX は拡張の親の `include/` を見るので、platform gem は archive の
-  `include/{cccl,cute,cutlass}` を `lib/include` に同梱する(gz 3.3 MB、初回取得はしない)。
-  加えて CUDA スタックと CUDA toolkit のヘッダが利用者の環境に要る(上の表)。
-- **Linux CPU**: 別途 MLX の Linux CPU ビルドの archive が要る(今の pin は CUDA12 のみ)。
-  出せば GPU 無しで CI テストできる。
-- **検証**: macOS は CI(macos-15)で全スイート。Linux は CI(ubuntu)で bind + link まで。
+- **Linux**(2026-12-06 に CUDA から wgpu へ、docs/wgpu.md Phase 6): 取得するものは無い。
+  kernel は WGSL で、Vulkan のドライバが実行時にコンパイルする。MLX も CUDA も gem に入らない。
+  MLX CUDA の source build は `TOROBI_MLX_PREFIX` を立てた時だけ残る(CI には無い)。
+- **Linux CPU**: lavapipe(Mesa のソフトウェア Vulkan)で同じ gem が動く(`TOROBI_SOFTWARE_GPU=1`)。
+  CI はこれで全スイートを回す。
+- **検証**: macOS は CI(macos-15)で全スイート。Linux は CI(ubuntu、lavapipe)で全スイート。
   GPU は CI に無いので、GPU での学習は手動セッション(`notes/gpu-session-checklist.md`)で
   確かめ、Linux のリリースはそれをゲートにする。
 - **リリース工程**: 2 プラットフォーム × Ruby minor。mlx-c / MLX を上げるたびに作り直す。

@@ -14,11 +14,9 @@ use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use crate::mlxc::quantized::{dequantize, quantize, Mode, Quantization, Quantized};
-use crate::mlxc::transforms::eval;
-use crate::mlxc::{Array, Dtype};
 use serde::Deserialize;
 
+use crate::backend::{Backend, Dtype, Mode, Ops, Prim, Quantization, Quantized, Value};
 use crate::graph::{GraphConfig, InputSpec, ParameterSpec, Ref};
 use crate::op::{qualified, Op, Program, OBJECTIVE};
 use crate::tensor::{dtype_named, Tensor};
@@ -169,33 +167,39 @@ impl Plan {
     /// parameter built from its declaration is drawn from where the first
     /// step will draw from.
     #[cfg(test)]
-    pub fn open(graph_json: &str, weights: Weights<'_>) -> Result<(Self, Vec<Array>)> {
-        Self::open_seeded(graph_json, weights, 0)
+    pub fn open<B: Backend>(
+        b: &B,
+        graph_json: &str,
+        weights: Weights<'_>,
+    ) -> Result<(Self, Vec<B::Value>)> {
+        Self::open_seeded(b, graph_json, weights, 0)
     }
 
     /// The same, with the seed the fresh parameters are drawn from.
     ///
     /// Explicit because a run that starts partly from initializers is
     /// reproducible only if that draw is (docs/plan.md 11.1).
-    pub fn open_seeded(
+    pub fn open_seeded<B: Backend>(
+        b: &B,
         graph_json: &str,
         weights: Weights<'_>,
         seed: u64,
-    ) -> Result<(Self, Vec<Array>)> {
-        Self::open_budgeted(graph_json, weights, seed, EVAL_BUDGET)
+    ) -> Result<(Self, Vec<B::Value>)> {
+        Self::open_budgeted(b, graph_json, weights, seed, EVAL_BUDGET)
     }
 
     /// The same, evaluating every `budget` bytes of parameters rather than
     /// at [`EVAL_BUDGET`]: what the tests measure the peak with.
-    pub(crate) fn open_budgeted(
+    pub(crate) fn open_budgeted<B: Backend>(
+        b: &B,
         graph_json: &str,
         weights: Weights<'_>,
         seed: u64,
         budget: usize,
-    ) -> Result<(Self, Vec<Array>)> {
+    ) -> Result<(Self, Vec<B::Value>)> {
         let plan = Self::resolve(graph_json)?;
-        let mut source = Source::read(weights)?;
-        source.seed(seed)?;
+        let mut source = Source::read(b, weights)?;
+        source.seed(b, seed)?;
         // `materialize` consumes the source: a file's arrays are lazy
         // until asked, and evaluating is what reads them. Nothing but the
         // parameters themselves may hold them by then, or a weight the
@@ -203,9 +207,9 @@ impl Plan {
         // published quantized, docs/qlora.md 3.4) would be held twice
         // until the source went. It evaluates as it goes, every `budget`
         // bytes, which is what bounds the peak (`EVAL_BUDGET`).
-        let params = source.materialize(&plan, budget)?;
+        let params = source.materialize(b, &plan, budget)?;
         // Whatever is left since the last evaluation.
-        eval(params.iter())?;
+        b.sync(params.iter())?;
         Ok((plan, params))
     }
 
@@ -338,8 +342,12 @@ impl Plan {
     /// graph declared and anything a graph declared but the batch omits.
     /// A null dimension is symbolic and may differ from step to step
     /// (docs/plan.md 6.2).
-    pub fn bind(&self, batch: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Array>> {
-        self.bind_programs(batch, self.programs())
+    pub fn bind<B: Backend>(
+        &self,
+        b: &B,
+        batch: &BTreeMap<String, Tensor>,
+    ) -> Result<BTreeMap<String, B::Value>> {
+        self.bind_programs(b, batch, self.programs())
     }
 
     /// The same, for the models alone.
@@ -348,15 +356,20 @@ impl Plan {
     /// objective's own fields (the labels, a teacher's scores) are not
     /// something to ask a caller for. A batch that carries them anyway is
     /// still accepted, since they are fields this run reads.
-    pub fn bind_models(&self, batch: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Array>> {
-        self.bind_programs(batch, self.models.iter().map(|m| &m.program))
+    pub fn bind_models<B: Backend>(
+        &self,
+        b: &B,
+        batch: &BTreeMap<String, Tensor>,
+    ) -> Result<BTreeMap<String, B::Value>> {
+        self.bind_programs(b, batch, self.models.iter().map(|m| &m.program))
     }
 
-    fn bind_programs<'a>(
+    fn bind_programs<'a, B: Backend>(
         &self,
+        b: &B,
         batch: &BTreeMap<String, Tensor>,
         programs: impl Iterator<Item = &'a Program>,
-    ) -> Result<BTreeMap<String, Array>> {
+    ) -> Result<BTreeMap<String, B::Value>> {
         for name in batch.keys() {
             anyhow::ensure!(
                 self.input_names.iter().any(|w| w == name),
@@ -377,7 +390,7 @@ impl Plan {
                 let given = batch
                     .get(field)
                     .with_context(|| format!("the batch is missing input {field:?}"))?;
-                fields.insert(field.to_string(), bind_one(field, spec, given)?);
+                fields.insert(field.to_string(), bind_one(b, field, spec, given)?);
             }
         }
         Ok(fields)
@@ -392,7 +405,7 @@ impl Plan {
 /// shape says. A null dimension is symbolic and may differ from step to
 /// step (docs/plan.md 6.2), which is the one thing here that is allowed
 /// to vary.
-fn bind_one(field: &str, spec: &InputSpec, given: &Tensor) -> Result<Array> {
+fn bind_one<B: Backend>(b: &B, field: &str, spec: &InputSpec, given: &Tensor) -> Result<B::Value> {
     anyhow::ensure!(
         given.shape.len() == spec.shape.len(),
         "input {field:?}: rank {} does not match the declared {}",
@@ -422,28 +435,28 @@ fn bind_one(field: &str, spec: &InputSpec, given: &Tensor) -> Result<Array> {
         given.values.len(),
         given.shape
     );
-    given.to_array()
+    b.upload(given)
 }
 
 /// Initial parameters, read and waiting to be matched to what the graph
 /// declared.
-enum Source {
+enum Source<V> {
     Inline(BTreeMap<String, InitialTensor>),
     /// Keyed by qualified path.
-    File(std::collections::HashMap<String, Array>),
+    File(std::collections::HashMap<String, V>),
     /// Keyed by model, then by that model's own path, with the patterns
     /// naming what is expected to come from an initializer instead.
     Pretrained {
-        files: BTreeMap<String, std::collections::HashMap<String, Array>>,
+        files: BTreeMap<String, std::collections::HashMap<String, V>>,
         fresh: Vec<Pattern>,
         /// Split per parameter as they are built, so what one draws does
         /// not depend on how many came before it.
-        key: Option<Array>,
+        key: Option<V>,
         /// Weights the file held as numbers and the graph holds packed,
         /// quantized once each and handed out to the three parameters
         /// that share them, by qualified module path ("m.layers.0.q_proj").
         /// Goes with the source, before anything is evaluated.
-        quantized: std::collections::HashMap<String, Quantized>,
+        quantized: std::collections::HashMap<String, Quantized<V>>,
     },
 }
 
@@ -477,7 +490,7 @@ impl Piece {
         mine.then_some((weight, piece))
     }
 
-    fn take(self, quantized: &Quantized, path: &str) -> Result<Array> {
+    fn take<V: Clone>(self, quantized: &Quantized<V>, path: &str) -> Result<V> {
         Ok(match self {
             Piece::Weight => quantized.weight.clone(),
             Piece::Scales => quantized.scales.clone(),
@@ -489,22 +502,22 @@ impl Piece {
     }
 }
 
-impl Source {
-    fn read(weights: Weights<'_>) -> Result<Self> {
+impl<V: Value> Source<V> {
+    fn read<B: Backend<Value = V>>(b: &B, weights: Weights<'_>) -> Result<Self> {
         Ok(match weights {
             Weights::Inline(json) => {
                 let parsed: WeightsJson =
                     serde_json::from_str(json).context("parsing the initial parameters")?;
                 Source::Inline(parsed.params)
             }
-            Weights::File(path) => Source::File(read_safetensors(path)?),
+            Weights::File(path) => Source::File(read_safetensors(b, path)?),
             Weights::Pretrained { files, fresh } => Source::Pretrained {
                 files: files
                     .iter()
                     .map(|(model, path)| {
                         Ok((
                             model.clone(),
-                            read_safetensors(path)
+                            read_safetensors(b, path)
                                 .with_context(|| format!("model {model:?}"))?,
                         ))
                     })
@@ -526,16 +539,21 @@ impl Source {
     /// Evaluates every `budget` bytes of what it has made, so the reads
     /// behind them are consumed and freed before the next ones start
     /// (`EVAL_BUDGET`); what is left over is the caller's to evaluate.
-    fn materialize(mut self, plan: &Plan, budget: usize) -> Result<Vec<Array>> {
-        let mut params: Vec<Array> = Vec::with_capacity(plan.paths.len());
+    fn materialize<B: Backend<Value = V>>(
+        mut self,
+        b: &B,
+        plan: &Plan,
+        budget: usize,
+    ) -> Result<Vec<V>> {
+        let mut params: Vec<V> = Vec::with_capacity(plan.paths.len());
         let (mut pending, mut since) = (0usize, 0usize);
         for model in &plan.models {
             for i in model.slice.clone() {
-                let param = self.parameter(&model.name, plan, i)?;
+                let param = self.parameter(b, &model.name, plan, i)?;
                 pending += param.nbytes();
                 params.push(param);
                 if pending >= budget {
-                    eval(params[since..].iter())?;
+                    b.sync(params[since..].iter())?;
                     since = params.len();
                     pending = 0;
                 }
@@ -545,10 +563,10 @@ impl Source {
     }
 
     /// Where the fresh parameters are drawn from.
-    fn seed(&mut self, seed: u64) -> Result<()> {
+    fn seed<B: Backend<Value = V>>(&mut self, b: &B, seed: u64) -> Result<()> {
         if let Source::Pretrained { key, fresh, .. } = self {
             if !fresh.is_empty() {
-                *key = Some(crate::mlxc::random::key(seed)?);
+                *key = Some(b.random_key(seed)?);
             }
         }
         Ok(())
@@ -562,7 +580,13 @@ impl Source {
     /// good place to start an f32 run, and refusing it would be refusing
     /// the point of the exercise. `TrainState::restore` is the other case
     /// and refuses, because a resumed run has to be the same run.
-    fn parameter(&mut self, model: &str, plan: &Plan, index: usize) -> Result<Array> {
+    fn parameter<B: Backend<Value = V>>(
+        &mut self,
+        b: &B,
+        model: &str,
+        plan: &Plan,
+        index: usize,
+    ) -> Result<V> {
         let (path, spec) = (plan.paths[index].as_str(), &plan.specs[index]);
         let declared = dtype_named(&spec.dtype)
             .with_context(|| format!("parameter {path:?}: unknown dtype {:?}", spec.dtype))?;
@@ -584,7 +608,10 @@ impl Source {
                     t.data.len(),
                     t.shape
                 );
-                Array::from_slice(&t.data, &t.shape)?
+                b.upload(&Tensor {
+                    shape: t.shape.clone(),
+                    values: crate::tensor::Values::F32(t.data.clone()),
+                })?
             }
             Source::File(arrays) => {
                 let array = arrays.get(path).with_context(|| {
@@ -605,18 +632,18 @@ impl Source {
                     // Its own key, split from the run's by the path, so a
                     // parameter draws the same numbers wherever it sits in
                     // the declaration order.
-                    let (_, mine) = crate::mlxc::random::split(key, 2)?;
+                    let mine = b.run(&Prim::SplitKey(1), &[key])?;
                     // Drawn in f32, as every initializer draws, and held in
                     // the declared dtype like anything read from a file.
                     // Returned as drawn, a bf16 adapter's matrices started
                     // f32 (2026-11-09).
-                    let drawn = crate::init::build(spec, &mine)?;
-                    return Ok(if drawn.dtype() == declared { drawn } else { drawn.as_dtype(declared)? });
+                    let drawn = crate::init::build(b, spec, &mine)?;
+                    return b.cast(&drawn, declared);
                 }
-                let arrays = files.get_mut(model).with_context(|| {
-                    format!("no file was given for model {model:?}")
-                })?;
-                if let Some(piece) = quantized_on_read(arrays, quantized, plan, index)? {
+                let arrays = files
+                    .get_mut(model)
+                    .with_context(|| format!("no file was given for model {model:?}"))?;
+                if let Some(piece) = quantized_on_read(b, arrays, quantized, plan, index)? {
                     // Quantized in the file's dtype; the declared one is
                     // applied below, as to anything read from a file.
                     piece
@@ -633,18 +660,14 @@ impl Source {
                             spec.path
                         )
                     })?;
-                    match dequantized(arrays, path, spec, &array, declared)? {
+                    match dequantized(b, arrays, path, spec, &array, declared)? {
                         Some(numbers) => numbers,
                         None => shaped(&array, path, spec)?,
                     }
                 }
             }
         };
-        Ok(if array.dtype() == declared {
-            array
-        } else {
-            array.as_dtype(declared)?
-        })
+        b.cast(&array, declared)
     }
 }
 
@@ -737,7 +760,10 @@ fn output_names(models: &[Model]) -> Vec<String> {
 /// which. The path may be the file, the index, or the directory holding
 /// either; the arrays come back under one map either way, since the
 /// shards are an artifact of the upload and not of the model.
-fn read_safetensors(path: &Path) -> Result<std::collections::HashMap<String, Array>> {
+fn read_safetensors<B: Backend>(
+    b: &B,
+    path: &Path,
+) -> Result<std::collections::HashMap<String, B::Value>> {
     let path = if path.is_dir() {
         let whole = path.join("model.safetensors");
         let index = path.join("model.safetensors.index.json");
@@ -760,15 +786,19 @@ fn read_safetensors(path: &Path) -> Result<std::collections::HashMap<String, Arr
         path.display()
     );
     if path.extension().and_then(|e| e.to_str()) == Some("json") {
-        return read_sharded(&path);
+        return read_sharded(b, &path);
     }
-    Array::load_safetensors(&path).with_context(|| format!("reading {}", path.display()))
+    b.load_safetensors(&path)
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 /// The shards an index names, as one map. A tensor named in two shards
 /// is refused: the index is what says where each one is, and two
 /// answers is none.
-fn read_sharded(index: &Path) -> Result<std::collections::HashMap<String, Array>> {
+fn read_sharded<B: Backend>(
+    b: &B,
+    index: &Path,
+) -> Result<std::collections::HashMap<String, B::Value>> {
     #[derive(Deserialize)]
     struct Index {
         weight_map: BTreeMap<String, String>,
@@ -782,7 +812,9 @@ fn read_sharded(index: &Path) -> Result<std::collections::HashMap<String, Array>
     let mut arrays = std::collections::HashMap::new();
     for shard in shards {
         let file = dir.join(shard);
-        let loaded = Array::load_safetensors(&file).with_context(|| format!("reading shard {}", file.display()))?;
+        let loaded = b
+            .load_safetensors(&file)
+            .with_context(|| format!("reading shard {}", file.display()))?;
         for (name, array) in loaded {
             anyhow::ensure!(
                 !arrays.contains_key(&name),
@@ -813,12 +845,13 @@ fn read_sharded(index: &Path) -> Result<std::collections::HashMap<String, Array>
 /// weight packed already ((A) applies: the shapes have to match as
 /// declared). An error when the numbers are not the shape the packed
 /// declaration unpacks to, saying both.
-fn quantized_on_read(
-    arrays: &mut std::collections::HashMap<String, Array>,
-    quantized: &mut std::collections::HashMap<String, Quantized>,
+fn quantized_on_read<B: Backend>(
+    b: &B,
+    arrays: &mut std::collections::HashMap<String, B::Value>,
+    quantized: &mut std::collections::HashMap<String, Quantized<B::Value>>,
     plan: &Plan,
     index: usize,
-) -> Result<Option<Array>> {
+) -> Result<Option<B::Value>> {
     let Some((weight, piece)) = Piece::of(plan, index) else {
         return Ok(None);
     };
@@ -851,8 +884,12 @@ fn quantized_on_read(
         packed.quantization.bits,
         packed.quantization.group_size
     );
-    let done = quantize(&numbers, packed.quantization)
-        .with_context(|| format!("parameter {:?}: quantizing what the file holds", plan.paths[weight]))?;
+    let done = b.quantize(&numbers, packed.quantization).with_context(|| {
+        format!(
+            "parameter {:?}: quantizing what the file holds",
+            plan.paths[weight]
+        )
+    })?;
     let mine = piece.take(&done, path)?;
     quantized.insert(module.to_string(), done);
     Ok(Some(mine))
@@ -871,13 +908,14 @@ fn quantized_on_read(
 ///
 /// The scales and biases are taken out of the file's map as the weight
 /// was: once the numbers are built, nothing else should hold them.
-fn dequantized(
-    arrays: &mut std::collections::HashMap<String, Array>,
+fn dequantized<B: Backend>(
+    b: &B,
+    arrays: &mut std::collections::HashMap<String, B::Value>,
     path: &str,
     spec: &ParameterSpec,
-    weight: &Array,
+    weight: &B::Value,
     declared: Dtype,
-) -> Result<Option<Array>> {
+) -> Result<Option<B::Value>> {
     if weight.dtype() != Dtype::Uint32 || declared == Dtype::Uint32 {
         return Ok(None);
     }
@@ -921,13 +959,24 @@ fn dequantized(
         [2, 3, 4, 5, 6, 8].contains(&bits) && [32, 64, 128].contains(&group_size),
         said()
     );
-    let quantization = Quantization { group_size, bits, mode: Mode::Affine };
-    let numbers = dequantize(weight, &scales, biases.as_ref(), quantization, Some(declared))
+    let quantization = Quantization {
+        group_size,
+        bits,
+        mode: Mode::Affine,
+    };
+    let numbers = b
+        .dequantize(
+            weight,
+            &scales,
+            biases.as_ref(),
+            quantization,
+            Some(declared),
+        )
         .with_context(|| format!("parameter {path:?}: dequantizing what the file holds"))?;
     Ok(Some(numbers))
 }
 
-fn shaped(array: &Array, path: &str, spec: &ParameterSpec) -> Result<Array> {
+fn shaped<V: Value>(array: &V, path: &str, spec: &ParameterSpec) -> Result<V> {
     anyhow::ensure!(
         array.shape() == spec.shape,
         "parameter {path:?}: the file holds shape {:?}, the graph declares {:?}",
@@ -983,14 +1032,31 @@ impl std::fmt::Debug for Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::testing::{backend, f32s as array, read, V};
     use crate::fixtures;
     use crate::tensor::Values;
-    use crate::mlxc::Dtype;
     use serde_json::{json, Value};
 
     /// The common case in these tests: parameters as JSON.
-    fn open(config: &str, weights: &str) -> Result<(Plan, Vec<Array>)> {
-        Plan::open(config, Weights::Inline(weights))
+    fn open(config: &str, weights: &str) -> Result<(Plan, Vec<V>)> {
+        Plan::open(&backend(), config, Weights::Inline(weights))
+    }
+
+    fn zeros(shape: &[i32], dtype: Dtype) -> V {
+        backend()
+            .run(
+                &Prim::Zeros {
+                    shape: shape.to_vec(),
+                    dtype,
+                },
+                &[],
+            )
+            .unwrap()
+    }
+
+    fn save(path: &std::path::Path, named: &[(&str, V)]) {
+        let refs: Vec<(&str, &V)> = named.iter().map(|(n, a)| (*n, a)).collect();
+        backend().save_safetensors(&refs, None, path).unwrap();
     }
 
     /// The message from an open that should have failed. `unwrap_err`
@@ -1127,7 +1193,10 @@ mod tests {
             )]
             .into_iter()
             .collect();
-            assert!(plan.bind(&batch).is_ok(), "{rows} rows should bind");
+            assert!(
+                plan.bind(&backend(), &batch).is_ok(),
+                "{rows} rows should bind"
+            );
         }
     }
 
@@ -1140,7 +1209,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let e = plan.bind(&batch).unwrap_err();
+        let e = plan.bind(&backend(), &batch).unwrap_err();
         assert!(e.to_string().contains("dimension 1 is 3"), "{e}");
     }
 
@@ -1150,7 +1219,7 @@ mod tests {
         let batch = [("x".to_string(), tensor(vec![4], Values::F32(vec![0.0; 4])))]
             .into_iter()
             .collect();
-        let e = plan.bind(&batch).unwrap_err();
+        let e = plan.bind(&backend(), &batch).unwrap_err();
         assert!(e.to_string().contains("rank 1"), "{e}");
     }
 
@@ -1160,7 +1229,7 @@ mod tests {
         let batch = [("x".to_string(), tensor(vec![2, 2], Values::I32(vec![0; 4])))]
             .into_iter()
             .collect();
-        let e = plan.bind(&batch).unwrap_err();
+        let e = plan.bind(&backend(), &batch).unwrap_err();
         assert!(e.to_string().contains("declared f32"), "{e}");
     }
 
@@ -1173,7 +1242,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let e = plan.bind(&batch).unwrap_err();
+        let e = plan.bind(&backend(), &batch).unwrap_err();
         assert!(e.to_string().contains("3 values for shape"), "{e}");
     }
 
@@ -1186,46 +1255,53 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let e = plan.bind(&batch).unwrap_err();
+        let e = plan.bind(&backend(), &batch).unwrap_err();
         assert!(e.to_string().contains("no input named \"y\""), "{e}");
     }
 
     #[test]
     fn a_field_a_graph_reads_but_the_batch_omits_is_refused() {
         let plan = plan_for_bind();
-        let e = plan.bind(&BTreeMap::new()).unwrap_err();
+        let e = plan.bind(&backend(), &BTreeMap::new()).unwrap_err();
         assert!(e.to_string().contains("missing input \"x\""), "{e}");
     }
 
     /// Writes what the graph declares into a safetensors file, the way a
     /// checkpoint does: keyed by qualified path.
-    fn write_parameters(dir: &std::path::Path, named: &[(&str, Array)]) -> std::path::PathBuf {
+    fn write_parameters(dir: &std::path::Path, named: &[(&str, V)]) -> std::path::PathBuf {
         let path = dir.join("parameters.safetensors");
-        Array::save_safetensors(named.iter().map(|(n, a)| (n, a)), None, &path).unwrap();
+        save(&path, named);
         path
     }
 
     #[test]
     fn parameters_can_come_from_a_file_named_the_way_the_graph_names_them() {
         let dir = tempfile::tempdir().unwrap();
-        let file = write_parameters(
-            dir.path(),
-            &[("m.w", Array::from_slice(&[5.0f32, 6.0], &[2]).unwrap())],
-        );
+        let file = write_parameters(dir.path(), &[("m.w", array(&[5.0, 6.0], &[2]))]);
 
         let (config, _) = fixtures::scaled_mean();
-        let (plan, params) = Plan::open(&config, Weights::File(&file)).unwrap();
+        let (plan, params) = Plan::open(&backend(), &config, Weights::File(&file)).unwrap();
         assert_eq!(plan.paths, vec!["m.w"]);
-        assert_eq!(crate::tensor::to_tensor(&params[0]).unwrap().shape, vec![2]);
+        assert_eq!(backend().download(&params[0]).unwrap().shape, vec![2]);
     }
 
-    fn pretrained(dir: &std::path::Path, embedding_packed: bool) -> Result<(Plan, Vec<Array>)> {
-        let files = BTreeMap::from([("m".to_string(), fixtures::quantized::file(dir, embedding_packed))]);
-        Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] })
+    fn pretrained(dir: &std::path::Path, embedding_packed: bool) -> Result<(Plan, Vec<V>)> {
+        let files = BTreeMap::from([(
+            "m".to_string(),
+            fixtures::quantized::file(dir, embedding_packed),
+        )]);
+        Plan::open(
+            &backend(),
+            &fixtures::quantized::config(),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        )
     }
 
-    fn f32s(array: &Array) -> Vec<f32> {
-        array.contiguous().unwrap().as_slice::<f32>().unwrap().to_vec()
+    fn f32s(array: &V) -> Vec<f32> {
+        read(array)
     }
 
     /// A published 4-bit file holds its embedding packed, and the graph
@@ -1280,12 +1356,19 @@ mod tests {
     #[test]
     fn a_packed_weight_the_shapes_cannot_account_for_is_refused() {
         use fixtures::quantized::{file_with, D_IN, EMB_ROWS};
-        let packed = |cols: i32| Array::zeros::<u32>(&[EMB_ROWS as i32, cols]).unwrap();
-        let scales = |groups: i32| Array::zeros::<f32>(&[EMB_ROWS as i32, groups]).unwrap();
-        let open = |emb: Vec<(&str, Array)>| {
+        let packed = |cols: i32| zeros(&[EMB_ROWS as i32, cols], Dtype::Uint32);
+        let scales = |groups: i32| zeros(&[EMB_ROWS as i32, groups], Dtype::Float32);
+        let open = |emb: Vec<(&str, V)>| {
             let dir = tempfile::tempdir().unwrap();
             let files = BTreeMap::from([("m".to_string(), file_with(dir.path(), emb))]);
-            match Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] }) {
+            match Plan::open(
+                &backend(),
+                &fixtures::quantized::config(),
+                Weights::Pretrained {
+                    files: &files,
+                    fresh: &[],
+                },
+            ) {
                 Ok(_) => panic!("this file should not have opened"),
                 Err(e) => format!("{e:#}"),
             }
@@ -1310,30 +1393,40 @@ mod tests {
     /// share it are handed the pieces of one quantization.
     #[test]
     fn a_weight_the_file_holds_as_numbers_is_quantized_as_it_is_read() {
-        use crate::mlxc::quantized::quantize;
         use fixtures::quantized::{D_IN, D_OUT, QUANTIZATION};
         let dir = tempfile::tempdir().unwrap();
         let (file, written) = fixtures::quantized::file_bf16(dir.path());
         let files = BTreeMap::from([("m".to_string(), file)]);
-        let (plan, params) =
-            Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] }).unwrap();
+        let (plan, params) = Plan::open(
+            &backend(),
+            &fixtures::quantized::config(),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        )
+        .unwrap();
 
-        let want = quantize(&written, QUANTIZATION).unwrap();
+        let want = backend().quantize(&written, QUANTIZATION).unwrap();
         let at = |path: &str| &params[plan.index_of(path).unwrap()];
         let weight = at("m.proj.weight");
         assert_eq!(weight.dtype(), Dtype::Uint32);
         assert_eq!(weight.shape(), &[D_OUT as i32, (D_IN * 4 / 32) as i32]);
         assert_eq!(
-            weight.contiguous().unwrap().as_slice::<u32>().unwrap(),
-            want.weight.contiguous().unwrap().as_slice::<u32>().unwrap(),
-            "the packed words are MLX's own"
+            read(weight),
+            read(&want.weight),
+            "the packed words are the backend's own"
         );
         for (path, wanted) in [("m.proj.scales", &want.scales), ("m.proj.biases", want.biases.as_ref().unwrap())] {
             let got = at(path);
             // Declared f32 here, so the bf16 scales the file's dtype gave
             // are widened; the numbers are the same.
             assert_eq!(got.dtype(), Dtype::Float32, "{path}");
-            assert_eq!(f32s(got), f32s(&wanted.as_dtype(Dtype::Float32).unwrap()), "{path}");
+            assert_eq!(
+                f32s(got),
+                f32s(&crate::backend::Ops::cast(&backend(), wanted, Dtype::Float32).unwrap()),
+                "{path}"
+            );
         }
         // `head` and `emb` are read as before.
         assert_eq!(f32s(at("m.head.weight")), vec![1.0; D_OUT]);
@@ -1356,7 +1449,6 @@ mod tests {
     /// assertion would still fail.
     #[test]
     fn opening_a_bf16_file_as_a_quantized_model_does_not_keep_the_numbers() {
-        use crate::mlxc::memory;
         let (d_out, d_in) = (512usize, 1024usize);
         let dir = tempfile::tempdir().unwrap();
         let (file, written) = fixtures::quantized::file_bf16_sized(dir.path(), d_out, d_in);
@@ -1364,10 +1456,10 @@ mod tests {
         let files = BTreeMap::from([("m".to_string(), file)]);
 
         let settled = || {
-            let mut active = memory::active().unwrap();
+            let mut active = backend().memory().unwrap().active;
             for _ in 0..200 {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let again = memory::active().unwrap();
+                let again = backend().memory().unwrap().active;
                 if again == active {
                     break;
                 }
@@ -1376,18 +1468,24 @@ mod tests {
             active
         };
         let before = settled();
-        let (plan, params) =
-            Plan::open(&fixtures::quantized::config_sized(d_out, d_in), Weights::Pretrained { files: &files, fresh: &[] })
-                .unwrap();
+        let (plan, params) = Plan::open(
+            &backend(),
+            &fixtures::quantized::config_sized(d_out, d_in),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        )
+        .unwrap();
         let numbers = d_out * d_in * 2;
         let packed = d_out * d_in / 2 + 2 * d_out * (d_in / 32) * 4;
-        let mut held = memory::active().unwrap().saturating_sub(before);
+        let mut held = backend().memory().unwrap().active.saturating_sub(before);
         for _ in 0..200 {
             if held < numbers {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
-            held = memory::active().unwrap().saturating_sub(before);
+            held = backend().memory().unwrap().active.saturating_sub(before);
         }
         assert!(
             held < numbers,
@@ -1406,7 +1504,6 @@ mod tests {
     /// bf16, evaluated one at a time: the peak stays below the file.
     #[test]
     fn evaluating_as_a_run_opens_keeps_the_peak_below_the_file() {
-        use crate::mlxc::memory;
         let (n, d_out, d_in) = (8usize, 256usize, 1024usize);
         let dir = tempfile::tempdir().unwrap();
         let (config, file) = fixtures::quantized::stack(dir.path(), n, d_out, d_in);
@@ -1415,11 +1512,21 @@ mod tests {
         let packed_each = d_out * d_in / 2 + 2 * d_out * (d_in / 32) * 4;
 
         let peak_of = |budget: usize| {
-            memory::clear_cache().unwrap();
-            let before = memory::active().unwrap();
-            memory::reset_peak().unwrap();
-            let opened = Plan::open_budgeted(&config, Weights::Pretrained { files: &files, fresh: &[] }, 0, budget).unwrap();
-            let peak = memory::peak().unwrap().saturating_sub(before);
+            backend().clear_cache().unwrap();
+            let before = backend().memory().unwrap().active;
+            backend().reset_peak().unwrap();
+            let opened = Plan::open_budgeted(
+                &backend(),
+                &config,
+                Weights::Pretrained {
+                    files: &files,
+                    fresh: &[],
+                },
+                0,
+                budget,
+            )
+            .unwrap();
+            let peak = backend().memory().unwrap().peak.saturating_sub(before);
             drop(opened);
             peak
         };
@@ -1441,21 +1548,31 @@ mod tests {
     /// and what the file holds.
     #[test]
     fn numbers_that_do_not_unpack_to_the_declared_shape_are_refused() {
-        let open = |proj: Array| {
+        let open = |proj: V| {
             let dir = tempfile::tempdir().unwrap();
-            let files = BTreeMap::from([("m".to_string(), fixtures::quantized::file_with_proj(dir.path(), proj))]);
-            match Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] }) {
+            let files = BTreeMap::from([(
+                "m".to_string(),
+                fixtures::quantized::file_with_proj(dir.path(), proj),
+            )]);
+            match Plan::open(
+                &backend(),
+                &fixtures::quantized::config(),
+                Weights::Pretrained {
+                    files: &files,
+                    fresh: &[],
+                },
+            ) {
                 Ok(_) => panic!("this file should not have opened"),
                 Err(e) => format!("{e:#}"),
             }
         };
-        let narrow = open(Array::zeros::<f32>(&[8, 60]).unwrap());
+        let narrow = open(zeros(&[8, 60], Dtype::Float32));
         assert!(narrow.contains("neither the packed [8, 8] u32"), "{narrow}");
         assert!(narrow.contains("nor the [8, 64] it would be quantized from"), "{narrow}");
         assert!(narrow.contains("Float32 [8, 60]"), "{narrow}");
 
         // The packed shape in a float dtype is not a packed weight.
-        let float_words = open(Array::zeros::<f32>(&[8, 8]).unwrap());
+        let float_words = open(zeros(&[8, 8], Dtype::Float32));
         assert!(float_words.contains("Float32 [8, 8]"), "{float_words}");
     }
 
@@ -1466,11 +1583,15 @@ mod tests {
     fn a_sharded_checkpoint_reads_as_one_whether_named_by_its_index_or_its_directory() {
         let dir = tempfile::tempdir().unwrap();
         let (config, _) = fixtures::teacher_and_student();
-        let shard = |name: &str, tensors: &[(&str, Array)]| {
-            Array::save_safetensors(tensors.iter().map(|(n, a)| (*n, a)), None, dir.path().join(name)).unwrap();
-        };
-        shard("model-00001-of-00002.safetensors", &[("scale", Array::from_slice(&[3.0f32, 4.0], &[2]).unwrap())]);
-        shard("model-00002-of-00002.safetensors", &[("other", Array::from_slice(&[1.0f32], &[1]).unwrap())]);
+        let shard = |name: &str, tensors: &[(&str, V)]| save(&dir.path().join(name), tensors);
+        shard(
+            "model-00001-of-00002.safetensors",
+            &[("scale", array(&[3.0, 4.0], &[2]))],
+        );
+        shard(
+            "model-00002-of-00002.safetensors",
+            &[("other", array(&[1.0], &[1]))],
+        );
         let index = dir.path().join("model.safetensors.index.json");
         std::fs::write(
             &index,
@@ -1483,9 +1604,23 @@ mod tests {
         .unwrap();
 
         for given in [index.clone(), dir.path().to_path_buf()] {
-            let files = BTreeMap::from([("teacher".to_string(), given.clone()), ("student".to_string(), given)]);
-            let (plan, params) = Plan::open(&config, Weights::Pretrained { files: &files, fresh: &[] }).unwrap();
-            assert_eq!(f32s(&params[plan.index_of("teacher.scale").unwrap()]), vec![3.0, 4.0]);
+            let files = BTreeMap::from([
+                ("teacher".to_string(), given.clone()),
+                ("student".to_string(), given),
+            ]);
+            let (plan, params) = Plan::open(
+                &backend(),
+                &config,
+                Weights::Pretrained {
+                    files: &files,
+                    fresh: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                f32s(&params[plan.index_of("teacher.scale").unwrap()]),
+                vec![3.0, 4.0]
+            );
         }
 
         std::fs::write(
@@ -1497,8 +1632,14 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        shard("model-00001-of-00002.safetensors", &[("scale", Array::from_slice(&[3.0f32, 4.0], &[2]).unwrap())]);
-        shard("model-00002-of-00002.safetensors", &[("scale", Array::from_slice(&[0.0f32, 0.0], &[2]).unwrap())]);
+        shard(
+            "model-00001-of-00002.safetensors",
+            &[("scale", array(&[3.0, 4.0], &[2]))],
+        );
+        shard(
+            "model-00002-of-00002.safetensors",
+            &[("scale", array(&[0.0, 0.0], &[2]))],
+        );
         std::fs::write(
             &index,
             json!({"weight_map": {
@@ -1508,16 +1649,36 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let files = BTreeMap::from([("teacher".to_string(), index.clone()), ("student".to_string(), index.clone())]);
-        let said = match Plan::open(&config, Weights::Pretrained { files: &files, fresh: &[] }) {
+        let files = BTreeMap::from([
+            ("teacher".to_string(), index.clone()),
+            ("student".to_string(), index.clone()),
+        ]);
+        let said = match Plan::open(
+            &backend(),
+            &config,
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        ) {
             Ok(_) => panic!("two shards hold \"scale\""),
             Err(e) => format!("{e:#}"),
         };
         assert!(said.contains("more than one shard"), "{said}");
 
         let empty = tempfile::tempdir().unwrap();
-        let files = BTreeMap::from([("teacher".to_string(), empty.path().to_path_buf()), ("student".to_string(), empty.path().to_path_buf())]);
-        let said = match Plan::open(&config, Weights::Pretrained { files: &files, fresh: &[] }) {
+        let files = BTreeMap::from([
+            ("teacher".to_string(), empty.path().to_path_buf()),
+            ("student".to_string(), empty.path().to_path_buf()),
+        ]);
+        let said = match Plan::open(
+            &backend(),
+            &config,
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        ) {
             Ok(_) => panic!("an empty directory holds nothing"),
             Err(e) => format!("{e:#}"),
         };
@@ -1534,24 +1695,31 @@ mod tests {
         graph["models"]["m"]["parameters"][0]["dtype"] = json!("bf16");
         graph["models"]["m"]["parameters"][0]["initializer"] = json!({"type": "normal", "std": 0.02});
         let dir = tempfile::tempdir().unwrap();
-        let file = write_parameters(dir.path(), &[("unrelated", Array::from_f32(1.0).unwrap())]);
+        let file = write_parameters(dir.path(), &[("unrelated", array(&[1.0], &[]))]);
         let files = BTreeMap::from([("m".to_string(), file)]);
         let fresh = vec!["m.w".to_string()];
-        let (plan, params) =
-            Plan::open(&graph.to_string(), Weights::Pretrained { files: &files, fresh: &fresh }).unwrap();
-        assert_eq!(params[plan.index_of("m.w").unwrap()].dtype(), Dtype::Bfloat16);
+        let (plan, params) = Plan::open(
+            &backend(),
+            &graph.to_string(),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &fresh,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            params[plan.index_of("m.w").unwrap()].dtype(),
+            Dtype::Bfloat16
+        );
     }
 
     #[test]
     fn a_file_missing_a_parameter_says_which_and_what_the_names_should_be() {
         let dir = tempfile::tempdir().unwrap();
-        let file = write_parameters(
-            dir.path(),
-            &[("something.else", Array::from_slice(&[0.0f32, 0.0], &[2]).unwrap())],
-        );
+        let file = write_parameters(dir.path(), &[("something.else", array(&[0.0, 0.0], &[2]))]);
 
         let (config, _) = fixtures::scaled_mean();
-        let e = match Plan::open(&config, Weights::File(&file)) {
+        let e = match Plan::open(&backend(), &config, Weights::File(&file)) {
             Ok(_) => panic!("this should not have opened"),
             Err(e) => format!("{e:#}"),
         };
@@ -1562,13 +1730,10 @@ mod tests {
     #[test]
     fn a_file_holding_another_shape_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let file = write_parameters(
-            dir.path(),
-            &[("m.w", Array::from_slice(&[1.0f32, 2.0, 3.0], &[3]).unwrap())],
-        );
+        let file = write_parameters(dir.path(), &[("m.w", array(&[1.0, 2.0, 3.0], &[3]))]);
 
         let (config, _) = fixtures::scaled_mean();
-        let e = match Plan::open(&config, Weights::File(&file)) {
+        let e = match Plan::open(&backend(), &config, Weights::File(&file)) {
             Ok(_) => panic!("this should not have opened"),
             Err(e) => format!("{e:#}"),
         };
@@ -1580,15 +1745,15 @@ mod tests {
         // Importing is starting somewhere, not resuming: a model published
         // in bf16 is a fine place to start an f32 run.
         let dir = tempfile::tempdir().unwrap();
-        let half = Array::from_slice(&[0.5f32, 2.0], &[2]).unwrap()
-            .as_dtype(Dtype::Bfloat16)
+        let half = backend()
+            .cast(&array(&[0.5, 2.0], &[2]), Dtype::Bfloat16)
             .unwrap();
         let file = write_parameters(dir.path(), &[("m.w", half)]);
 
         let (config, _) = fixtures::scaled_mean();
-        let (_, params) = Plan::open(&config, Weights::File(&file)).unwrap();
+        let (_, params) = Plan::open(&backend(), &config, Weights::File(&file)).unwrap();
         assert_eq!(params[0].dtype(), Dtype::Float32);
-        let held = crate::tensor::to_tensor(&params[0]).unwrap();
+        let held = backend().download(&params[0]).unwrap();
         match held.values {
             Values::F32(v) => assert_eq!(v, vec![0.5, 2.0]),
             _ => panic!("a parameter is f32"),
@@ -1599,7 +1764,7 @@ mod tests {
     fn a_file_that_is_not_there_says_so_rather_than_reporting_a_missing_parameter() {
         let (config, _) = fixtures::scaled_mean();
         let missing = std::path::Path::new("/nowhere/parameters.safetensors");
-        let e = match Plan::open(&config, Weights::File(missing)) {
+        let e = match Plan::open(&backend(), &config, Weights::File(missing)) {
             Ok(_) => panic!("this should not have opened"),
             Err(e) => format!("{e:#}"),
         };

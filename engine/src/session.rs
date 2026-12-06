@@ -12,42 +12,47 @@
 //! those three are reachable through, and the one place a step's parts are
 //! put in order.
 //!
-//! It comes in two halves. [`SessionCore`] holds the MLX state and does
-//! the work; it is crate-private, so nothing outside can reach MLX past
-//! the runtime. [`Session`] is the public face, and every one of its
-//! methods that touches MLX goes through [`crate::runtime`]. Which methods
-//! those are is decided here, where MLX is owned, and never by the caller
-//! (notes/ENGINE_RUNTIME_BOUNDARY_PLAN.md section 4).
+//! It comes in two halves. [`SessionCore`] holds the device state and does
+//! the work; it is crate-private, so nothing outside can reach the backend
+//! past the runtime. [`Session`] is the public face, and every one of its
+//! methods that touches the device goes through [`crate::runtime`]. Which
+//! methods those are is decided here, where the backend is owned, and
+//! never by the caller (notes/ENGINE_RUNTIME_BOUNDARY_PLAN.md section 4).
+//!
+//! Generic over the backend (`B: Backend`, docs/wgpu.md 3.3); the crate's
+//! `Session` is this on the build's `backend::Selected`.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use crate::mlxc::transforms::eval;
 
+use crate::backend::Backend;
 use crate::executor;
 use crate::interp::{Stat, Taps, Tapped, Watch};
 use crate::optimizer::Config as OptimizerConfig;
 use crate::plan::{Plan, Weights};
 use crate::runtime::{runtime, RuntimeError};
 use crate::state::TrainState;
-use crate::tensor::{to_tensor, Batch, Tensor};
+use crate::tensor::{Batch, Tensor};
 
 /// What a caller gets back: either the value, or which layer refused.
 pub type Outcome<T> = std::result::Result<T, RuntimeError>;
 
 /// A loaded run. The public face; the state is behind it.
-pub struct Session {
+pub struct Session<B: Backend> {
     /// Taken out by `close`, and by `Drop` if `close` never came.
-    core: Option<SessionCore>,
+    core: Option<SessionCore<B>>,
 }
 
-/// The MLX state, and the work on it. Crate-private on purpose: reaching
+/// The device state, and the work on it. Crate-private on purpose: reaching
 /// this without the runtime is the bug the runtime exists to prevent.
-pub(crate) struct SessionCore {
+pub(crate) struct SessionCore<B: Backend> {
+    /// What computes for this run.
+    backend: B,
     /// What this run does, settled when it opened.
     plan: Plan,
     /// What it has accumulated since.
-    state: TrainState,
+    state: TrainState<B>,
     /// What the window is watching: node name to how much of it to bring
     /// back. Read-only; changing the set changes what a step evaluates,
     /// so it takes effect from the next one.
@@ -56,19 +61,21 @@ pub(crate) struct SessionCore {
     tapped: BTreeMap<String, Tensor>,
 }
 
-impl SessionCore {
+impl<B: Backend> SessionCore<B> {
     fn open_with(
         graph_json: &str,
         weights: Weights<'_>,
         optimizer: OptimizerConfig,
         seed: u64,
     ) -> Result<Self> {
+        let backend = B::open()?;
         // One seed, used twice: a parameter built from its declaration is
         // drawn from where the run's first step will draw from, so what a
         // run does is a function of its seed and nothing else.
-        let (plan, params) = Plan::open_seeded(graph_json, weights, seed)?;
-        let state = TrainState::new(&plan, params, optimizer, seed)?;
+        let (plan, params) = Plan::open_seeded(&backend, graph_json, weights, seed)?;
+        let state = TrainState::new(&backend, &plan, params, optimizer, seed)?;
         Ok(Self {
+            backend,
             plan,
             state,
             taps: Taps::new(),
@@ -146,7 +153,7 @@ impl SessionCore {
     /// released.
     pub(crate) fn run_step(&mut self, batch: &Batch) -> Result<f32> {
         self.trains()?;
-        let fields = self.plan.bind(batch)?;
+        let fields = self.plan.bind(&self.backend, batch)?;
         self.update(&fields)
     }
 
@@ -173,15 +180,20 @@ impl SessionCore {
     /// other, so the parts of a batch can be watched as they go.
     pub(crate) fn accumulate(&mut self, batch: &Batch) -> Result<f32> {
         self.trains()?;
-        let fields = self.plan.bind(batch)?;
+        let fields = self.plan.bind(&self.backend, batch)?;
         let part = self.state.part_rng()?;
         let pass = match &part {
             Some(rng) => self.state.pass_with(rng),
             None => self.state.pass(),
         };
-        let (loss, grads, tapped) =
-            executor::differentiate(&self.plan, pass, &fields, &self.taps)?;
-        let tapped = Self::to_host(tapped)?;
+        let (loss, grads, tapped) = executor::differentiate(
+            &self.backend,
+            &self.plan,
+            pass,
+            &fields,
+            &self.taps,
+        )?;
+        let tapped = self.to_host(tapped)?;
         let loss = self.state.accumulate(&loss, &grads)?;
         self.tapped = tapped;
         Ok(loss)
@@ -200,11 +212,16 @@ impl SessionCore {
     ///
     /// The taps report this pass, as they report any pass.
     pub(crate) fn evaluate(&mut self, batch: &Batch) -> Result<f32> {
-        let fields = self.plan.bind(batch)?;
-        let (loss, tapped) =
-            executor::evaluate(&self.plan, self.state.pass().params, &fields, &self.taps)?;
+        let fields = self.plan.bind(&self.backend, batch)?;
+        let (loss, tapped) = executor::evaluate(
+            &self.backend,
+            &self.plan,
+            self.state.pass().params,
+            &fields,
+            &self.taps,
+        )?;
         self.record(tapped)?;
-        Ok(loss.item::<f32>()?)
+        crate::backend::Ops::item(&self.backend, &loss)
     }
 
     /// Named model outputs for `batch`, without taking a step.
@@ -222,9 +239,10 @@ impl SessionCore {
         wanted: &[String],
     ) -> Result<Vec<(String, Tensor)>> {
         let names = self.wanted(wanted)?;
-        let fields = self.plan.bind_models(batch)?;
+        let fields = self.plan.bind_models(&self.backend, batch)?;
         let mut tapped = Tapped::new();
         let produced = executor::produce(
+            &self.backend,
             &self.plan,
             self.state.pass().params,
             &fields,
@@ -241,11 +259,11 @@ impl SessionCore {
                 .with_context(|| format!("{name:?} was not produced by the pass"))?;
             found.push((name.clone(), value.clone()));
         }
-        eval(found.iter().map(|(_, value)| value))?;
+        self.backend.sync(found.iter().map(|(_, value)| value))?;
         self.record(tapped)?;
         found
             .into_iter()
-            .map(|(name, value)| Ok((name, to_tensor(&value)?)))
+            .map(|(name, value)| Ok((name, self.backend.download(&value)?)))
             .collect()
     }
 
@@ -277,26 +295,36 @@ impl SessionCore {
         batch: &Batch,
         of: &[String],
     ) -> Result<Vec<(String, Tensor)>> {
-        let fields = self.plan.bind(batch)?;
-        let (_, grads) =
-            executor::differentiate_fields(&self.plan, self.state.pass().params, &fields, of)?;
+        let fields = self.plan.bind(&self.backend, batch)?;
+        let (_, grads) = executor::differentiate_fields(
+            &self.backend,
+            &self.plan,
+            self.state.pass().params,
+            &fields,
+            of,
+        )?;
         of.iter()
             .cloned()
             .zip(grads)
-            .map(|(name, grad)| Ok((name, to_tensor(&grad)?)))
+            .map(|(name, grad)| Ok((name, self.backend.download(&grad)?)))
             .collect()
     }
 
     /// Gradients as copies, by qualified parameter path. Only differentiated
     /// parameters appear: a frozen model's have none.
     pub(crate) fn gradients(&self, batch: &Batch) -> Result<Vec<(String, Tensor)>> {
-        let fields = self.plan.bind(batch)?;
-        let (_, grads, _) =
-            executor::differentiate(&self.plan, self.state.pass(), &fields, &Taps::new())?;
+        let fields = self.plan.bind(&self.backend, batch)?;
+        let (_, grads, _) = executor::differentiate(
+            &self.backend,
+            &self.plan,
+            self.state.pass(),
+            &fields,
+            &Taps::new(),
+        )?;
         self.trainable()
             .into_iter()
             .zip(grads)
-            .map(|(path, grad)| Ok((path, to_tensor(&grad)?)))
+            .map(|(path, grad)| Ok((path, self.backend.download(&grad)?)))
             .collect()
     }
 
@@ -322,8 +350,20 @@ impl SessionCore {
     /// Writes one model's parameters as an HF-compatible fp32 safetensors
     /// file, stripping the GraphConfig model name from each path. `merge`
     /// is an adapter's scale, to fold it into the weights.
-    pub(crate) fn export_model(&self, model: &str, dir: &str, merge: Option<f32>) -> Result<Vec<(String, String)>> {
-        crate::export::write(&self.plan, self.state.params(), model, dir, merge)
+    pub(crate) fn export_model(
+        &self,
+        model: &str,
+        dir: &str,
+        merge: Option<f32>,
+    ) -> Result<Vec<(String, String)>> {
+        crate::export::write(
+            &self.backend,
+            &self.plan,
+            self.state.params(),
+            model,
+            dir,
+            merge,
+        )
     }
 
     /// [`Self::export_model`] with the weights stored as `dtype` ("f32", "bf16" or "f16").
@@ -335,12 +375,12 @@ impl SessionCore {
         dtype: &str,
     ) -> Result<Vec<(String, String)>> {
         let dtype = crate::export::dtype_named(dtype)?;
-        crate::export::write_as(&self.plan, self.state.params(), model, dir, merge, dtype)
+        crate::export::write_as(&self.backend, &self.plan, self.state.params(), model, dir, merge, dtype)
     }
 
     /// Writes one model's adapter alone, as PEFT names it.
     pub(crate) fn export_adapter(&self, model: &str, dir: &str) -> Result<Vec<(String, String)>> {
-        crate::export::write_adapter(&self.plan, self.state.params(), model, dir)
+        crate::export::write_adapter(&self.backend, &self.plan, self.state.params(), model, dir)
     }
 
     /// Restores state written by [`Session::save`], refusing anything that
@@ -352,32 +392,37 @@ impl SessionCore {
     /// One step over already-bound inputs: differentiate, read the taps,
     /// then commit. The taps are converted before the state moves so that
     /// a step either happens whole or not at all.
-    fn update(&mut self, fields: &BTreeMap<String, crate::mlxc::Array>) -> Result<f32> {
-        let (loss, grads, tapped) =
-            executor::differentiate(&self.plan, self.state.pass(), fields, &self.taps)?;
+    fn update(&mut self, fields: &BTreeMap<String, B::Value>) -> Result<f32> {
+        let (loss, grads, tapped) = executor::differentiate(
+            &self.backend,
+            &self.plan,
+            self.state.pass(),
+            fields,
+            &self.taps,
+        )?;
         // Brought back before the state moves, so a step either happens
         // whole or not at all.
-        let tapped = Self::to_host(tapped)?;
+        let tapped = self.to_host(tapped)?;
         let loss = self.state.advance(&loss, &grads)?;
         self.tapped = tapped;
         Ok(loss)
     }
 
     /// Keeps what the taps saw, as host-side copies.
-    fn record(&mut self, tapped: Tapped) -> Result<()> {
-        self.tapped = Self::to_host(tapped)?;
+    fn record(&mut self, tapped: Tapped<B::Value>) -> Result<()> {
+        self.tapped = self.to_host(tapped)?;
         Ok(())
     }
 
-    fn to_host(tapped: Tapped) -> Result<BTreeMap<String, Tensor>> {
+    fn to_host(&self, tapped: Tapped<B::Value>) -> Result<BTreeMap<String, Tensor>> {
         tapped
             .iter()
-            .map(|(name, value)| Ok((name.clone(), to_tensor(value)?)))
+            .map(|(name, value)| Ok((name.clone(), self.backend.download(value)?)))
             .collect()
     }
 }
 
-/// The public face. Every method that touches MLX goes through the
+/// The public face. Every method that touches the device goes through the
 /// runtime; which ones those are is settled here rather than by whoever
 /// is calling (notes/ENGINE_RUNTIME_BOUNDARY_PLAN.md section 4.3).
 ///
@@ -385,7 +430,7 @@ impl SessionCore {
 /// no `Array`, evaluates none, copies nothing off the device, frees none,
 /// and touches neither the allocator nor the stream. Everything else waits
 /// its turn.
-impl Session {
+impl<B: Backend> Session<B> {
     /// What `open` runs with: plain SGD, which has no state to restore,
     /// and a seed of zero.
     ///
@@ -685,38 +730,38 @@ impl Session {
     pub(crate) fn rng_for_test(&self) -> Tensor {
         let core = self.core.as_ref().expect("open");
         runtime()
-            .execute(|| crate::tensor::to_tensor(core.state.pass().rng))
+            .execute(|| core.backend.download(core.state.pass().rng))
             .expect("reading the RNG key")
     }
 
     /// A value of the open session that does not reach MLX.
-    fn read<R>(&self, f: impl FnOnce(&SessionCore) -> R) -> Outcome<R> {
+    fn read<R>(&self, f: impl FnOnce(&SessionCore<B>) -> R) -> Outcome<R> {
         Ok(f(self.core()?))
     }
 
     /// A change to the open session that does not reach MLX (a knob).
-    fn adjust<R>(&mut self, f: impl FnOnce(&mut SessionCore) -> R) -> Outcome<R> {
+    fn adjust<R>(&mut self, f: impl FnOnce(&mut SessionCore<B>) -> R) -> Outcome<R> {
         Ok(f(self.core_mut()?))
     }
 
     /// An operation on the open session that reaches MLX, through the
     /// runtime's gate: the one way every such call goes.
-    fn gated<R>(&self, f: impl FnOnce(&SessionCore) -> Result<R>) -> Outcome<R> {
+    fn gated<R>(&self, f: impl FnOnce(&SessionCore<B>) -> Result<R>) -> Outcome<R> {
         let core = self.core()?;
         runtime().execute(|| f(core))
     }
 
     /// The same, for an operation that changes the session.
-    fn gated_mut<R>(&mut self, f: impl FnOnce(&mut SessionCore) -> Result<R>) -> Outcome<R> {
+    fn gated_mut<R>(&mut self, f: impl FnOnce(&mut SessionCore<B>) -> Result<R>) -> Outcome<R> {
         let core = self.core_mut()?;
         runtime().execute(|| f(core))
     }
 
-    fn core(&self) -> Outcome<&SessionCore> {
+    fn core(&self) -> Outcome<&SessionCore<B>> {
         self.core.as_ref().ok_or_else(closed)
     }
 
-    fn core_mut(&mut self) -> Outcome<&mut SessionCore> {
+    fn core_mut(&mut self) -> Outcome<&mut SessionCore<B>> {
         self.core.as_mut().ok_or_else(closed)
     }
 }
@@ -724,7 +769,7 @@ impl Session {
 /// The GC frees device memory as surely as `close` does, so both go the
 /// same way. A session dropped without being closed still releases under
 /// the gate, and still leaks rather than frees in a forked child.
-impl Drop for Session {
+impl<B: Backend> Drop for Session<B> {
     fn drop(&mut self) {
         if let Some(core) = self.core.take() {
             let _ = runtime().release(core);
@@ -739,8 +784,10 @@ fn closed() -> RuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The build's session; the generic struct has no backend to infer.
     use crate::fixtures;
     use crate::tensor::Values;
+    pub(crate) use crate::Session;
 
     pub fn session(which: (String, String)) -> Session {
         let (config, weights) = which;
@@ -1189,10 +1236,11 @@ mod tests {
 
 #[cfg(test)]
 mod evaluation_tests {
+    use crate::fixtures;
     use super::tests::*;
     use super::*;
     use crate::tensor::Values;
-    use crate::fixtures;
+    use crate::Session;
 
     #[test]
     fn a_step_whose_loss_is_not_finite_is_not_taken() {
@@ -1343,6 +1391,7 @@ mod evaluation_tests {
 mod checkpoint_tests {
     use super::*;
     use crate::fixtures;
+    use crate::Session;
 
     fn open(which: (String, String)) -> Session {
         Session::open(&which.0, Weights::Inline(&which.1)).unwrap()
@@ -1505,7 +1554,9 @@ mod checkpoint_tests {
         let pairs = session.export_model("student", &out, None).unwrap();
         assert_eq!(pairs, vec![("student.scale".to_string(), "scale".to_string())]);
 
-        let arrays = crate::mlxc::Array::load_safetensors(std::path::Path::new(&out).join("model.safetensors")).unwrap();
+        let arrays = crate::backend::testing::backend()
+            .load_safetensors(&std::path::Path::new(&out).join("model.safetensors"))
+            .unwrap();
         assert!(arrays.contains_key("scale"));
         assert!(!arrays.contains_key("student.scale"));
         assert!(!arrays.contains_key("teacher.scale"), "only one model is exported");

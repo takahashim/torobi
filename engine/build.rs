@@ -6,8 +6,16 @@ use std::{env, fs};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=TOROBI_MLX_PREFIX");
-    let prefix = env::var_os("TOROBI_MLX_PREFIX").map(PathBuf::from);
+    // Only a build with the `mlx` backend binds and links MLX; without it
+    // the prefix is not needed and not read.
+    let mlx = env::var_os("CARGO_FEATURE_MLX").is_some();
+    let prefix = mlx
+        .then(|| env::var_os("TOROBI_MLX_PREFIX").map(PathBuf::from))
+        .flatten();
     record_mlx_version(prefix.as_deref());
+    if !mlx {
+        return;
+    }
     bind_mlx_c(prefix.as_deref());
     link_metallib_beside_test_binaries(prefix.as_deref());
     link_jit_headers_beside_test_binaries(prefix.as_deref());
@@ -57,8 +65,10 @@ fn bind_mlx_c(prefix: Option<&Path>) {
         }
     } else {
         println!("cargo:rustc-link-lib=stdc++");
-        link_cpu_linux();
-        link_cuda();
+        link_cpu_linux(prefix);
+        if platform_of(prefix).contains("cuda") {
+            link_cuda();
+        }
     }
 
     println!("cargo:rerun-if-changed={}", umbrella.display());
@@ -88,8 +98,56 @@ fn bind_mlx_c(prefix: Option<&Path>) {
 /// to whoever links it. MLX's own CMake package names OpenBLAS for both
 /// (`share/cmake/MLX/MLXTargets.cmake`, which is what the archive was
 /// built against), so this names it too: `libopenblas-dev` on Ubuntu.
-fn link_cpu_linux() {
-    println!("cargo:rustc-link-lib=openblas");
+///
+/// A prefix built by hand against another BLAS says so in its manifest
+/// (`blas netlib`, which is Ubuntu's `libblas-dev` and `liblapack-dev`),
+/// and `TOROBI_MLX_BLAS` names the libraries outright (`blas;lapack`)
+/// when neither is right.
+fn link_cpu_linux(prefix: &Path) {
+    println!("cargo:rerun-if-env-changed=TOROBI_MLX_BLAS");
+    let libraries = match env::var("TOROBI_MLX_BLAS") {
+        Ok(named) if !named.is_empty() => named,
+        _ if manifest_value(prefix, "blas").is_some_and(|said| said.starts_with("netlib")) => {
+            "blas;lapack".into()
+        }
+        _ => "openblas".into(),
+    };
+    for library in libraries.split(';').filter(|l| !l.is_empty()) {
+        println!("cargo:rustc-link-lib={library}");
+    }
+}
+
+/// What the prefix's manifest says under `key`, if it has a manifest and
+/// the manifest says.
+fn manifest_value(prefix: &Path, key: &str) -> Option<String> {
+    let manifest = [
+        prefix.join("MANIFEST.txt"),
+        prefix.parent()?.join("MANIFEST.txt"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())?;
+    let text = fs::read_to_string(manifest).ok()?;
+    text.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some(key))
+            .then(|| words.next().map(str::to_string))
+            .flatten()
+    })
+}
+
+/// Which backend the prefix's MLX was built with, as its manifest names
+/// the platform (`linux-x86_64-cuda12`, `linux-x86_64-cpu`,
+/// `macos-arm64`). Decides what else has to be linked, and what has to be
+/// found at run time. Unstated means the archive predates the field,
+/// which on Linux was always CUDA.
+fn platform_of(prefix: &Path) -> String {
+    manifest_value(prefix, "platform").unwrap_or_else(|| {
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            "linux-x86_64-cuda12".into()
+        } else {
+            "unstated".into()
+        }
+    })
 }
 
 /// A static MLX built for CUDA leaves these to whoever links it. `stubs`
@@ -127,6 +185,14 @@ fn record_mlx_version(prefix: Option<&Path>) {
         println!("cargo:rerun-if-changed={}", path.display());
         fs::read_to_string(path).ok()
     });
+    if let Some(prefix) = prefix {
+        println!(
+            "cargo:rustc-env=TOROBI_MLX_PLATFORM={}",
+            platform_of(prefix)
+        );
+    } else {
+        println!("cargo:rustc-env=TOROBI_MLX_PLATFORM=unstated");
+    }
     for (key, var) in [("mlx", "TOROBI_MLX_VERSION"), ("mlx-c", "TOROBI_MLX_C_REVISION")] {
         let value = said
             .as_deref()
@@ -136,7 +202,11 @@ fn record_mlx_version(prefix: Option<&Path>) {
                     (words.next() == Some(key)).then(|| words.next()).flatten()
                 })
             })
-            .unwrap_or("unstated: the MLX prefix carries no MANIFEST.txt");
+            .unwrap_or(if env::var_os("CARGO_FEATURE_MLX").is_some() {
+                "unstated: the MLX prefix carries no MANIFEST.txt"
+            } else {
+                "none: not an MLX build"
+            });
         println!("cargo:rustc-env={var}={value}");
     }
 }
@@ -195,6 +265,10 @@ fn link_jit_headers_beside_test_binaries(prefix: Option<&Path>) {
     let (Some(profile_dir), Some(prefix)) = (profile_dir(), prefix) else {
         return;
     };
+    if !platform_of(prefix).contains("cuda") {
+        // A CPU build of MLX compiles nothing at run time.
+        return;
+    }
     let include = prefix.join("include");
     if !include.join("cccl").is_dir() {
         // The print is the point: without these, the first JIT-compiled

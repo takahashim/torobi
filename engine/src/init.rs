@@ -9,33 +9,53 @@
 //! Drawn from the run's seed, not from a global. `docs/plan.md` section
 //! 11.1 lists "parameter 初期化 seed" among the state a reproducible run
 //! must manage explicitly, and this is where that begins: the same seed
-//! and the same graph give the same starting parameters, on any machine.
+//! and the same graph give the same starting parameters, on any machine
+//! with the same backend (docs/wgpu.md 3.7: the draws are the backend's).
 
 use anyhow::{Context, Result};
-use crate::mlxc::Array;
 use serde_json::Value;
 
+use crate::backend::{Backend, Dtype, Prim};
 use crate::graph::ParameterSpec;
 
-/// One parameter, as its declaration says it should start.
+/// One parameter, as its declaration says it should start, in f32.
 ///
 /// `key` is this parameter's own, split from the run's by the caller, so
 /// that what one parameter draws does not depend on how many were built
 /// before it.
-pub fn build(spec: &ParameterSpec, key: &Array) -> Result<Array> {
+pub fn build<B: Backend>(b: &B, spec: &ParameterSpec, key: &B::Value) -> Result<B::Value> {
     let kind = spec
         .initializer
         .get("type")
         .and_then(Value::as_str)
         .with_context(|| format!("parameter {:?}: its initializer has no type", spec.path))?;
-    let shape = &spec.shape;
+    let shape = spec.shape.clone();
 
     Ok(match kind {
-        "zeros" => Array::zeros::<f32>(shape)?,
-        "ones" => Array::ones::<f32>(shape)?,
+        "zeros" => b.run(
+            &Prim::Zeros {
+                shape,
+                dtype: Dtype::Float32,
+            },
+            &[],
+        )?,
+        "ones" => b.run(
+            &Prim::Ones {
+                shape,
+                dtype: Dtype::Float32,
+            },
+            &[],
+        )?,
         "normal" => {
             let std = number(spec, "std").unwrap_or(0.02);
-            crate::mlxc::random::normal::<f32>(shape, 0.0, std, key)?
+            b.run(
+                &Prim::Normal {
+                    shape,
+                    loc: 0.0,
+                    scale: std,
+                },
+                &[key],
+            )?
         }
         // Kaiming uniform as PyTorch's `Linear` uses it
         // (`kaiming_uniform_(w, a=sqrt(5))`): bound 1 / sqrt(fan_in),
@@ -54,7 +74,14 @@ pub fn build(spec: &ParameterSpec, key: &Array) -> Result<Array> {
                 spec.path
             );
             let bound = fan_in.sqrt().recip();
-            crate::mlxc::random::uniform::<f32>(-bound, bound, shape, key)?
+            b.run(
+                &Prim::Uniform {
+                    shape,
+                    lower: -bound,
+                    upper: bound,
+                },
+                &[key],
+            )?
         }
         other => anyhow::bail!(
             "parameter {:?}: initializer {other:?} is not one this engine builds \
@@ -76,26 +103,22 @@ mod tests {
     /// and PEFT draw from, 1 / sqrt(896), and goes no further.
     #[test]
     fn kaiming_uniform_draws_within_one_over_the_root_of_fan_in() {
-        crate::runtime::runtime()
-            .execute(|| {
-                let mut initializer = serde_json::Map::new();
-                initializer.insert("type".into(), "kaiming_uniform".into());
-                let spec = ParameterSpec {
-                    path: "a".into(),
-                    shape: vec![8, 896],
-                    dtype: "float32".into(),
-                    initializer,
-                    trainable: true,
-                };
-                let drawn = build(&spec, &crate::mlxc::random::key(42)?)?;
-                drawn.eval()?;
-                let widest = drawn.as_slice::<f32>()?.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-                let bound = 1.0 / 896f32.sqrt();
-                assert!(widest <= bound, "{widest} is outside +-{bound}");
-                // (7168 draws: the widest comes within 1% of the bound)
-                assert!(widest > 0.99 * bound, "{widest} does not reach +-{bound}");
-                Ok(())
-            })
-            .unwrap();
+        use crate::backend::testing::{backend, read};
+        let b = backend();
+        let mut initializer = serde_json::Map::new();
+        initializer.insert("type".into(), "kaiming_uniform".into());
+        let spec = ParameterSpec {
+            path: "a".into(),
+            shape: vec![8, 896],
+            dtype: "float32".into(),
+            initializer,
+            trainable: true,
+        };
+        let drawn = build(&b, &spec, &b.random_key(42).unwrap()).unwrap();
+        let widest = read(&drawn).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let bound = 1.0 / 896f32.sqrt();
+        assert!(widest <= bound, "{widest} is outside +-{bound}");
+        // (7168 draws: the widest comes within 1% of the bound)
+        assert!(widest > 0.99 * bound, "{widest} does not reach +-{bound}");
     }
 }
