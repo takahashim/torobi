@@ -956,14 +956,14 @@ pub fn matmul_tiled(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // `li` fetches in pass `j`: `e = li + 256 j`, split so that `e`'s fast
     // index runs along the operand's contiguous dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 128u + m] = v;"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 128u + m] = v;"
     } else {
-        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 128u + m] = v;"
+        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 128u + m] = v;"
     };
     let b_load = if tb {
-        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = v;"
+        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = v;"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = v;"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = v;"
     };
     // The unchecked vector loads of an interior tile: 512 vec4s per slab,
     // two per thread (`e4 = li + 256 j`).
@@ -1016,7 +1016,13 @@ var<workgroup> Bs: array<f32, 2048>;
     let N = mt[1];
     let K = mt[2];
     let batch = mt[5];
-    let bi = wg.z;
+    // Split K: `wg.z` is `s · batch + bi`, and part `s` sums k in
+    // [s · chunk, (s + 1) · chunk) into its own C (`chunk` is a multiple
+    // of 16, and is K when there is one part).
+    let chunk = mt[6u + 2u * batch];
+    let bi = wg.z % batch;
+    let kbeg = (wg.z / batch) * chunk;
+    let kend = min(K, kbeg + chunk);
     let m0 = wg.y * 128u;
     let n0 = wg.x * 128u;
     let a_off = mt[6u + bi];
@@ -1025,7 +1031,7 @@ var<workgroup> Bs: array<f32, 2048>;
     let tn = (li % 16u) * 8u;
     // An interior tile of aligned operands takes the vector loads.
     let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 16u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
-{decl}    for (var kb = 0u; kb < K; kb = kb + 16u) {{
+{decl}    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
         if (full) {{
             for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_load4} }}
             for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {b_load4} }}
@@ -1039,7 +1045,7 @@ var<workgroup> Bs: array<f32, 2048>;
 {inner}        }}
 {slab_end}        workgroupBarrier();
     }}
-    let c_off = bi * M * N;
+    let c_off = wg.z * M * N;
 {store}}}
 "
     );
@@ -1126,21 +1132,23 @@ pub fn line_scales(dtype: Dtype, contiguous: bool) -> Result<String> {
 /// of B is scaled by a power of two from [`line_scales`] as it is staged,
 /// and the result is unscaled: exact, since the scales are powers of two,
 /// and the cost of two small reductions before the GEMM. Inputs:
-/// `[a, b, scales of a's rows, scales of b's columns]`.
+/// `[a, b, scales of a's rows, scales of b's columns]`; `meta` as
+/// [`matmul_tiled`]'s, the chunk of K a part sums last (`split_k`), a
+/// multiple of 32.
 pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // The checked, scalar slab loads, for a tile at an edge (or an operand
     // whose rows are not 4-aligned): element `e = li + 256 j` of the slab,
     // split so `e`'s fast index runs along the operand's contiguous
     // dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
     } else {
-        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
     };
     let b_load = if tb {
-        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
     };
     // Rows 4-aligned in the layout each operand has.
     let a_aligned = if ta {
@@ -1198,18 +1206,18 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
         };
         t += "        if (full) {\n";
         t += "            var ra: array<vec4<f32>, 4>;\n            var rb: array<vec4<f32>, 4>;\n";
-        t += "            var kb = 0u;\n";
+        t += "            var kb = kbeg;\n";
         t += &format!("            for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch4} {b_fetch4} }}\n");
         t += "            loop {\n";
         t += &format!("                for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {{ {a_put4} }} {{ {b_put4} }} }}\n");
         t += "                kb = kb + 32u;\n";
-        t += "                let more = kb < K;\n";
+        t += "                let more = kb < kend;\n";
         t += &format!("                if (more) {{ for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch4} {b_fetch4} }} }}\n");
         t += &mma.replace("            ", "                ");
         t += "                if (!more) { break; }\n";
         t += "            }\n";
         t += "        } else {\n";
-        t += "            for (var kb = 0u; kb < K; kb = kb + 32u) {\n";
+        t += "            for (var kb = kbeg; kb < kend; kb = kb + 32u) {\n";
         t += &format!("                for (var j = 0u; j < 16u; j = j + 1u) {{ let e = li + 256u * j; {a_load} }}\n");
         t += &format!("                for (var j = 0u; j < 16u; j = j + 1u) {{ let e = li + 256u * j; {b_load} }}\n");
         t += &mma.replace("            ", "                ");
@@ -1234,6 +1242,7 @@ var<workgroup> Sa: array<vec4<f32>, 32>;
 var<workgroup> Sb: array<vec4<f32>, 32>;
 var<workgroup> shape: vec4<u32>;
 var<workgroup> offsets: vec4<u32>;
+var<workgroup> range: vec2<u32>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32,
         @builtin(subgroup_id) sg: u32, @builtin(num_subgroups) ns: u32,
@@ -1241,7 +1250,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     // The cooperative ops must sit in uniform control flow, and a storage
     // read (or a builtin) is not one to the validator: the loop bounds go
     // through workgroup memory and `workgroupUniformLoad`.
-    let bi = wg.z;
+    // `wg.z` is a part of K and a batch entry (`split_k`): the part's
+    // range of K is `[kbeg, kend)`, and its C goes to its own slice.
+    let bi = wg.z % mt[5];
     let m0 = wg.y * 128u;
     let n0 = wg.x * 128u;
     if (li == 0u) {{
@@ -1251,7 +1262,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let a_off = mt[6u + bi];
         let b_off = mt[6u + mt[5] + bi];
         // An interior tile of aligned operands takes the vector loads.
-        let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 32u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
+        let chunk = mt[6u + 2u * mt[5]];
+        let kbeg = (wg.z / mt[5]) * chunk;
+        range = vec2<u32>(kbeg, min(K, kbeg + chunk));
+        let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 32u == 0u) && (chunk % 32u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
         shape = vec4<u32>(M, N, K, ns);
         offsets = vec4<u32>(a_off, b_off, u32(full), 0u);
     }}
@@ -1263,7 +1277,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let a_off = o.x;
     let b_off = o.y;
     let full = o.z != 0u;
-    let c_off = bi * M * N;
+    let kr = workgroupUniformLoad(&range);
+    let kbeg = kr.x;
+    let kend = kr.y;
+    let c_off = wg.z * M * N;
     // The tile's row and column scales (`line_scales`): a power of two per
     // line that puts its largest element in [1, 2), so an f16 slab holds a
     // line of 1e-7s as well as one of 1s. Undone in the epilogue. Held as

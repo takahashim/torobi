@@ -1122,6 +1122,69 @@ mod tests {
         }
     }
 
+    /// A long K is split into parts summed apart (`split_k`): the part
+    /// boundaries, a K that is not a multiple of 16 (the scalar loads) and
+    /// one that is (the vector loads of a full 128 × 128 tile), every
+    /// layout, and a batch that is not folded, so `wg.z` carries both the
+    /// part and the batch entry. Against the host in f64.
+    #[test]
+    fn a_long_k_is_split_and_every_part_lands() {
+        let b = backend();
+        let mut rng = Lcg(20_261_207);
+        for (batch, m, k, n) in [(1usize, 70usize, 20_001usize, 65usize), (1, 128, 12_288, 128), (2, 64, 9_000, 72)] {
+            let a = rng.f32s(batch * m * k, 1.0);
+            let w = rng.f32s(batch * k * n, 1.0);
+            let mut want = vec![0f64; batch * m * n];
+            for bi in 0..batch {
+                for i in 0..m {
+                    for t in 0..k {
+                        let x = a[bi * m * k + i * k + t] as f64;
+                        let row = &w[bi * k * n + t * n..bi * k * n + (t + 1) * n];
+                        for (j, y) in row.iter().enumerate() {
+                            want[bi * m * n + i * n + j] += x * *y as f64;
+                        }
+                    }
+                }
+            }
+            let scale = want.iter().fold(0f64, |s, v| s.max(v.abs()));
+            // The transposed copies, for the T layouts.
+            let mut at = vec![0f32; a.len()];
+            let mut wt = vec![0f32; w.len()];
+            for bi in 0..batch {
+                for i in 0..m {
+                    for t in 0..k {
+                        at[bi * m * k + t * m + i] = a[bi * m * k + i * k + t];
+                    }
+                }
+                for t in 0..k {
+                    for j in 0..n {
+                        wt[bi * k * n + j * k + t] = w[bi * k * n + t * n + j];
+                    }
+                }
+            }
+            let shape = |r: usize, c: usize| -> Vec<i32> {
+                if batch > 1 { vec![batch as i32, r as i32, c as i32] } else { vec![r as i32, c as i32] }
+            };
+            let (a_mk, a_km) = (f32s(&a, &shape(m, k)), f32s(&at, &shape(k, m)));
+            let (w_kn, w_nk) = (f32s(&w, &shape(k, n)), f32s(&wt, &shape(n, k)));
+            for (layout, ta, tb, x, y) in [
+                ("NN", false, false, &a_mk, &w_kn),
+                ("TN", true, false, &a_km, &w_kn),
+                ("NT", false, true, &a_mk, &w_nk),
+                ("TT", true, true, &a_km, &w_nk),
+            ] {
+                let got = b.binary(Prim::Matmul { ta, tb }, x, y).unwrap();
+                assert_eq!(got.shape(), &shape(m, n)[..], "{layout}");
+                for (i, (g, w)) in read(&got).iter().zip(&want).enumerate() {
+                    assert!(
+                        (*g as f64 - w).abs() <= 1e-5 * scale,
+                        "[{batch}×]{m}×{k}×{n} {layout}: element {i}: {g} vs {w} (scale {scale})"
+                    );
+                }
+            }
+        }
+    }
+
     /// A gradient flowing back through a bf16 model is small: the loss is a
     /// mean, so a logit's gradient is 1e-3 / tokens and a deep layer's
     /// smaller still, below f16's normal range (6e-5) and down to its
@@ -1213,8 +1276,9 @@ mod tests {
             .unwrap()
         };
         // Two problems: one with edge tiles and an unaligned K (the checked
-        // loads), one of whole aligned tiles (the vector loads).
-        for (m, k, n) in [(300, 200, 1100), (384, 256, 1152), (1023, 8, 896), (897, 1024, 8), (9, 1024, 896), (39, 8, 39)] {
+        // loads), one of whole aligned tiles (the vector loads). The last
+        // two split K into parts (`split_k`), one with a short last part.
+        for (m, k, n) in [(300, 200, 1100), (384, 256, 1152), (1023, 8, 896), (897, 1024, 8), (9, 1024, 896), (39, 8, 39), (129, 9000, 136), (384, 12288, 256)] {
             let a32 = normal(1, &[m, k]);
             let w32 = normal(2, &[k, n]);
             let want = read(&b.matmul(&a32, &w32).unwrap());
@@ -1407,6 +1471,30 @@ mod precision_probe {
             e.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("{label:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", e[e.len() / 2], e[e.len() * 99 / 100], e[e.len() - 1]);
         }
+    }
+
+    /// A GEMM over Qwen's vocabulary (K = 151936) against f64, as the
+    /// head's gradient is: run once as it is and once with
+    /// `TOROBI_WGPU_SPLIT_K=0`, and with `TOROBI_WGPU_GEMM=coop` for the
+    /// matrix cores (whose f16 staging is then in the number too).
+    #[test]
+    #[ignore]
+    fn a_long_k_gemm_against_f64() {
+        let b = backend();
+        let mut rng = Lcg(11);
+        let (m, k, n) = (128usize, 151_936usize, 128usize);
+        let a: Vec<f32> = (0..m * k).map(|_| rng.normal() as f32).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| rng.normal() as f32).collect();
+        let got = read(&b.matmul(&f32s(&a, &[m as i32, k as i32]), &f32s(&w, &[k as i32, n as i32])).unwrap());
+        let (mut e2, mut x2) = (0f64, 0f64);
+        for i in 0..m {
+            for j in 0..n {
+                let exact: f64 = (0..k).map(|t| a[i * k + t] as f64 * w[t * n + j] as f64).sum();
+                e2 += (got[i * n + j] as f64 - exact).powi(2);
+                x2 += exact * exact;
+            }
+        }
+        println!("gemm {m} x {k} x {n}: rel L2 error {:.2e}", (e2 / x2).sqrt());
     }
 
     /// The other places a step sums or rounds, against f64: exp (WGSL

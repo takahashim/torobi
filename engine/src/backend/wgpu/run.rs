@@ -1531,6 +1531,31 @@ fn gemm_on_matrix_cores(a: Dtype, b: Dtype) -> bool {
         || *FORCED.get_or_init(|| std::env::var("TOROBI_WGPU_GEMM").ok().as_deref() == Some("coop"))
 }
 
+/// How many parts the tiled GEMMs (`matmul_tiled`, `matmul_coop`) split K
+/// into: one unless K is long,
+/// then enough that no part sums more than 4096 of it
+/// (`TOROBI_WGPU_SPLIT_K` sets the length for measuring; 0 turns it off).
+/// The parts' Cs are summed by the column reduce. One chain over a long K
+/// rounds in proportion to its length, and a long K over few tiles leaves
+/// most of the device idle: the gradient through Qwen's tied head
+/// (K = 151936) was 20 times further from f64 than numpy's BLAS, and is
+/// now a little nearer than it; 4096 was the fastest length measured, 2048 splitting
+/// ModernBERT's K = 2304 for nothing (docs/wgpu.md, 2026-12-06). On the
+/// matrix cores the same split halves a K = 151936 product's error.
+fn split_k(k: usize, batch: usize) -> usize {
+    static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let chunk = *CHUNK.get_or_init(|| {
+        std::env::var("TOROBI_WGPU_SPLIT_K")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096)
+    });
+    if chunk == 0 || k <= chunk {
+        return 1;
+    }
+    k.div_ceil(chunk).min(65535 / batch.max(1)).max(1)
+}
+
 fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val> {
     ensure!(
         a.ndim() >= 2 && b.ndim() >= 2,
@@ -1626,66 +1651,86 @@ fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val>
     let mut shape = out_batch.clone();
     shape.push(m);
     shape.push(n);
-    let out = alloc(gpu, Dtype::Float32, &shape)?;
-    if batch > 0 && m > 0 && n > 0 {
-        if k == 0 {
-            gpu.clear(out.buffer(gpu)?);
-        } else if gemm_tiles(m, n, batch) && gpu.coop && gemm_on_matrix_cores(a.dtype, b.dtype) {
-            let name = format!(
-                "matmul|coop|{:?}|{:?}|{}{}",
-                a.dtype, b.dtype, ta as u8, tb as u8
-            );
-            let kernel = gpu.kernel(&name, 4, || wgsl::matmul_coop(a.dtype, b.dtype, ta, tb))?;
-            // A row of A is contiguous unless A is read transposed; a
-            // column of B is contiguous only if B is.
-            let sa = line_scales(gpu, &ac, m, k, !ta, &meta[6..6 + batch])?;
-            let sb = line_scales(gpu, &bc, n, k, tb, &meta[6 + batch..])?;
-            let groups = Launch::Grid(
-                (n as u32).div_ceil(128),
-                (m as u32).div_ceil(128),
-                batch as u32,
-            );
-            gpu.dispatch(
-                &kernel,
-                &[ac.buffer(gpu)?, bc.buffer(gpu)?, sa.buffer(gpu)?, sb.buffer(gpu)?],
-                out.buffer(gpu)?,
-                &meta,
-                groups,
-            )?;
-        } else if gemm_tiles(m, n, batch) {
-            let name = format!(
-                "matmul|tiled|{:?}|{:?}|{}{}",
-                a.dtype, b.dtype, ta as u8, tb as u8
-            );
-            let kernel = gpu.kernel(&name, 2, || wgsl::matmul_tiled(a.dtype, b.dtype, ta, tb))?;
-            let groups = Launch::Grid(
-                (n as u32).div_ceil(128),
-                (m as u32).div_ceil(128),
-                batch as u32,
-            );
-            gpu.dispatch(
-                &kernel,
-                &[ac.buffer(gpu)?, bc.buffer(gpu)?],
-                out.buffer(gpu)?,
-                &meta,
-                groups,
-            )?;
-        } else {
-            let name = format!("matmul|{:?}|{:?}", a.dtype, b.dtype);
-            let kernel = gpu.kernel(&name, 2, || wgsl::matmul(a.dtype, b.dtype))?;
-            let groups = Launch::Grid(
-                (n as u32).div_ceil(64),
-                (m as u32).div_ceil(64),
-                batch as u32,
-            );
-            gpu.dispatch(
-                &kernel,
-                &[ac.buffer(gpu)?, bc.buffer(gpu)?],
-                out.buffer(gpu)?,
-                &meta,
-                groups,
-            )?;
-        }
+    let tiles = gemm_tiles(m, n, batch);
+    let coop = tiles && gpu.coop && gemm_on_matrix_cores(a.dtype, b.dtype);
+    let parts = if tiles { split_k(k as usize, batch) } else { 1 };
+    // The chunk of K each part sums, which the tiled kernels read after
+    // the offsets: all of K when there is one part. A multiple of their
+    // slab, 16 or (matrix cores) 32.
+    let chunk = (k as usize).div_ceil(parts).next_multiple_of(if coop { 32 } else { 16 });
+    let parts = (k as usize).div_ceil(chunk);
+    meta.push(if parts > 1 { chunk as u32 } else { k as u32 });
+    if batch == 0 || m == 0 || n == 0 {
+        return alloc(gpu, Dtype::Float32, &shape);
+    }
+    if k == 0 {
+        let out = alloc(gpu, Dtype::Float32, &shape)?;
+        gpu.clear(out.buffer(gpu)?);
+        return Ok(out);
+    }
+    if !tiles {
+        let out = alloc(gpu, Dtype::Float32, &shape)?;
+        let name = format!("matmul|{:?}|{:?}", a.dtype, b.dtype);
+        let kernel = gpu.kernel(&name, 2, || wgsl::matmul(a.dtype, b.dtype))?;
+        let groups = Launch::Grid(
+            (n as u32).div_ceil(64),
+            (m as u32).div_ceil(64),
+            batch as u32,
+        );
+        gpu.dispatch(
+            &kernel,
+            &[ac.buffer(gpu)?, bc.buffer(gpu)?],
+            out.buffer(gpu)?,
+            &meta,
+            groups,
+        )?;
+        return Ok(out);
+    }
+    // Each part's C to its own slice of `[parts, ...shape]`, summed by the
+    // column reduce; one part writes the output itself.
+    let mut out_shape = shape.clone();
+    if parts > 1 {
+        out_shape.insert(0, parts as i32);
+    }
+    let out = alloc(gpu, Dtype::Float32, &out_shape)?;
+    let groups = Launch::Grid(
+        (n as u32).div_ceil(128),
+        (m as u32).div_ceil(128),
+        (batch * parts) as u32,
+    );
+    if coop {
+        let name = format!(
+            "matmul|coop|{:?}|{:?}|{}{}",
+            a.dtype, b.dtype, ta as u8, tb as u8
+        );
+        let kernel = gpu.kernel(&name, 4, || wgsl::matmul_coop(a.dtype, b.dtype, ta, tb))?;
+        // A row of A is contiguous unless A is read transposed; a
+        // column of B is contiguous only if B is.
+        let sa = line_scales(gpu, &ac, m, k, !ta, &meta[6..6 + batch])?;
+        let sb = line_scales(gpu, &bc, n, k, tb, &meta[6 + batch..6 + 2 * batch])?;
+        gpu.dispatch(
+            &kernel,
+            &[ac.buffer(gpu)?, bc.buffer(gpu)?, sa.buffer(gpu)?, sb.buffer(gpu)?],
+            out.buffer(gpu)?,
+            &meta,
+            groups,
+        )?;
+    } else {
+        let name = format!(
+            "matmul|tiled|{:?}|{:?}|{}{}",
+            a.dtype, b.dtype, ta as u8, tb as u8
+        );
+        let kernel = gpu.kernel(&name, 2, || wgsl::matmul_tiled(a.dtype, b.dtype, ta, tb))?;
+        gpu.dispatch(
+            &kernel,
+            &[ac.buffer(gpu)?, bc.buffer(gpu)?],
+            out.buffer(gpu)?,
+            &meta,
+            groups,
+        )?;
+    }
+    if parts > 1 {
+        return reduce(gpu, &out, Some(&[0]), false, Reduce::Sum);
     }
     Ok(out)
 }
