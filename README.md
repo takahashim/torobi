@@ -310,6 +310,8 @@ gguflib and mlx-rs travel in [`licenses/`](./licenses). A source install
 on a Mac fetches the pre-built MLX, mlx-c included, from
 `takahashim/mlx-prebuilt` and links it on your machine, so the package you
 download carries no MLX bytes. The `x86_64-linux` platform gem is the
-wgpu backend and carries no MLX at all; it compiles in wgpu and naga
-(MIT or Apache-2.0) and the other Rust crates the engine depends on. `docs/vendoring.md` names all of
+wgpu backend and carries no MLX at all. Both gems also compile in the
+Rust crates the engine and the extension depend on (wgpu and naga in the
+Linux gem; MIT, Apache-2.0 and a few permissive others), and their
+notices are in `licenses/` too, one file per gem. `docs/vendoring.md` names all of
 them, with their licences and with what a redistributor owes.

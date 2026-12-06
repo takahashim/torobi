@@ -505,6 +505,18 @@ namespace :engine do
   end
 end
 
+# The notices of the Rust crates each platform gem compiles in
+# (licenses/README.md). Part of the default task, so that a Cargo.lock
+# that moves a crate moves its notice in the same commit: `check` fails
+# on a file that is out of date, and `write` brings it up to date.
+namespace :licenses do
+  desc "write licenses/rust-*.txt from Cargo.lock"
+  task(:write) { sh RbConfig.ruby, "script/rust_notices.rb" }
+
+  desc "check licenses/rust-*.txt against Cargo.lock"
+  task(:check) { sh RbConfig.ruby, "script/rust_notices.rb", "--check" }
+end
+
 # M1's last exit condition (docs/plan.md section 9.1): the gem installs
 # somewhere clean and takes a step there.
 #
@@ -565,5 +577,5 @@ end
 # the in-process figure under a floor that has to catch a file losing its
 # tests, not a module that is mostly network and environment
 # (`mlx_prebuilt.rb`). See JM-140.
-DEFAULT = %w[test parquet:test rust_test rust_test:facade engine:check].freeze
+DEFAULT = %w[test parquet:test rust_test rust_test:facade engine:check licenses:check].freeze
 task default: (Rake::Task.task_defined?(:rubocop) ? ["rubocop", *DEFAULT] : DEFAULT)
