@@ -199,6 +199,24 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
                 extra: &[*which as u32],
             })?
         }
+        Prim::PartKey(n) => {
+            let key = contiguous(gpu, x(0)?)?;
+            ensure!(key.dtype == Dtype::Uint32 && key.size() == 2, "a key is two u32 words, not {key:?}");
+            // A counter no split (`SplitKey`: second word 1) and no draw reaches.
+            ew(gpu, Ew {
+                out: Dtype::Uint32,
+                ct: Ct::U32,
+                shape: &[2],
+                inputs: &[(&key, Ct::U32)],
+                body: Body::Custom(
+                    "    let r = philox(vec4<u32>(mt[66], 2u, 0u, 0u), vec2<u32>(in0[0], in0[1]));
+    return select(r.x, r.y, i == 1u);
+",
+                ),
+                scalar: 0,
+                extra: &[*n],
+            })?
+        }
         Prim::Bernoulli { p } => draw(gpu, x(0)?, &x(1)?.shape, Dtype::Bool, Ct::U32,
             "    return u32(unit(r.x) < bitcast<f32>(mt[66]));\n", &[p.to_bits()])?,
         Prim::Normal { shape, loc, scale } => draw(gpu, x(0)?, shape, Dtype::Float32, Ct::F32,

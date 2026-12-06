@@ -26,15 +26,25 @@ module Torobi
   # part of the path a model's author and its adapter agree about: the
   # layer number is the model's business.
   #
-  # There is no dropout on the adapter here. PEFT has one; it is a
-  # regularizer rather than part of what LoRA means, and a graph that
-  # draws randomness cannot be back-propagated twice, which is what a
-  # gradient cache does (`Torobi::GradCache`).
-  LoRA = Data.define(:rank, :alpha, :on) do
+  # `dropout:` is PEFT's `lora_dropout`: the input of the low-rank path is
+  # dropped out before `A` reads it, in training and not otherwise, each
+  # adapted linear drawing its own mask. It is 0 by default, and then adds
+  # nothing to the graph, so what was built before is the same graph
+  # (and has the same digest). A graph that draws randomness cannot be
+  # back-propagated twice, which is what a gradient cache does, so
+  # `Torobi::GradCache` refuses one.
+  LoRA = Data.define(:rank, :alpha, :on, :dropout, :tokens) do
     # The two halves of the product, as a checkpoint spells them.
     SUFFIXES = %w[lora_A.weight lora_B.weight].freeze
 
-    def initialize(rank:, on:, alpha: nil)
+    # What the rows of a table that are trained are called beside the table
+    # (`trainable_token_indices` in PEFT's terms). A constant in this block belongs to
+    # `Torobi`, so it is read as a method.
+    TOKENS = "trainable_tokens_delta"
+
+    def self.rows_name = TOKENS
+
+    def initialize(rank:, on:, alpha: nil, dropout: 0.0, tokens: [])
       rank = Integer(rank)
       raise ConfigError, "a LoRA rank must be positive, got #{rank}" unless rank.positive?
 
@@ -43,8 +53,22 @@ module Torobi
 
       # alpha defaults to the rank, which is a scale of one: what the
       # rank changes is then capacity rather than step size.
-      super(rank:, alpha: Float(alpha || rank), on: on.freeze)
+      dropout = Float(dropout)
+      unless dropout >= 0.0 && dropout < 1.0
+        raise ConfigError, "a LoRA dropout is a chance in 0...1, got #{dropout}"
+      end
+
+      tokens = Array(tokens).map { |id| Integer(id) }.uniq
+      if tokens.any?(&:negative?)
+        raise ConfigError,
+              "a token to train is an id of 0 or more, got #{tokens.inspect}"
+      end
+
+      super(rank:, alpha: Float(alpha || rank), on: on.freeze, dropout:, tokens: tokens.freeze)
     end
+
+    # Whether the adapter trains rows of the embedding table (and of the output layer).
+    def tokens? = !tokens.empty?
 
     # What the low-rank product is multiplied by before it is added.
     def scale = alpha / rank
@@ -82,7 +106,9 @@ module Torobi
     # narrowed back to `x`'s dtype on the way out, so the layers around
     # it are as they were. They are the only parameters that train, and
     # bf16 holds a value to about 0.4%: an Adam step of 1e-4 on an entry
-    # of A near 0.08 is a change of 0.1%, which rounds away. mlx-lm makes
+    # of A near 0.02 (A starts within 1 / sqrt(d_in), 0.033 for 896) is
+    # a change of 0.5%, which bf16 rounds to a whole step of its own or
+    # away. mlx-lm makes
     # the same choice (`tuner/lora.py`: its matrices are made in MLX's
     # default f32 and the result is `astype(x.dtype)`). On an f32 model
     # neither cast is a node, and nothing changes.
@@ -90,7 +116,9 @@ module Torobi
       a_path, b_path = paths(name)
       a = g.param(a_path, [rank, d_in], dtype: :f32, init: { "type" => "kaiming_uniform" })
       b = g.param(b_path, [d_out, rank], dtype: :f32, init: { "type" => "zeros" })
-      down = g.matmul(g.cast(x, :f32), a.transpose(axes: [1, 0]))
+      wide = g.cast(x, :f32)
+      wide = wide.dropout(p: dropout) if dropout.positive?
+      down = g.matmul(wide, a.transpose(axes: [1, 0]))
       g.cast(g.matmul(down, b.transpose(axes: [1, 0])) * scale, x.dtype)
     end
 
@@ -115,7 +143,48 @@ module Torobi
     # whether what it is about to write holds an adapter, and it has the
     # paths rather than the LoRA that made them.
     def self.adapted?(path)
-      SUFFIXES.any? { |suffix| path.to_s.end_with?(".#{suffix}") }
+      path = path.to_s
+      SUFFIXES.any? { |suffix| path.end_with?(".#{suffix}") } || path.end_with?(".#{TOKENS}")
+    end
+
+    # The rows of an embedding table or an output layer that are trained, as what to add to
+    # what the table gives for them.
+    #
+    # PEFT trains these as the rows themselves, started from the table's. Held here as a
+    # difference from the table's, started at zero, so that nothing has to be copied out of a
+    # checkpoint to begin: what a row is, is the table's plus this. `Session#export_adapter!`
+    # translates at the boundary; `import_adapter!` does not yet read these rows.
+    #
+    # `ids` is what the model reads (`[rows, seq]`, i32) and the result is what is added to its
+    # embeddings. A token's rows are found in the graph from the ids (`relu(1 - |id - token|)`
+    # is 1 for the token and 0 for any other integer), so no field is added to a batch.
+    def token_embeddings(g, ids, dim:, name:, dtype:)
+      delta = g.param("#{name}.#{TOKENS}", [tokens.size, dim], dtype: :f32,
+init: { "type" => "zeros" })
+      found = g.cast(ids, :f32)
+      extra = nil
+      tokens.each_with_index do |token, i|
+        match = (((found - token).abs * -1.0) + 1.0).relu.reshape(shape: [-1, ids.shape[1], 1])
+        row = match * delta.slice(axis: 0, start: i, length: 1)
+        extra = extra ? extra + row : row
+      end
+      g.cast(extra, dtype)
+    end
+
+    # What the output layer adds to its scores for the trained rows: each row's score is the
+    # hidden state's product with the row, so the difference is the product with the difference,
+    # in the token's column. `columns` is `[vocab]`, 0, 1, 2, ... (the batch's `token_columns`).
+    # `delta` is the same parameter the embeddings use when the table is tied to the output.
+    def token_scores(g, hidden, columns, delta)
+      wide = g.cast(hidden, :f32)
+      extra = nil
+      tokens.each_with_index do |token, i|
+        product = g.matmul(wide, delta.slice(axis: 0, start: i, length: 1).transpose(axes: [1, 0]))
+        column = (((columns - token).abs * -1.0) + 1.0).relu
+        scored = product * column
+        extra = extra ? extra + scored : scored
+      end
+      g.cast(extra, hidden.dtype)
     end
 
     def adapted?(path) = self.class.adapted?(path)

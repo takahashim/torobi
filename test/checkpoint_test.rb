@@ -280,6 +280,52 @@ class CheckpointTest < Minitest::Test
   end
 
   # SGD has no slots, so it writes none; the checkpoint is still complete.
+  # A run that trains some of its parameters (a LoRA run trains an adapter's few
+  # megabytes of a model's gigabytes) need not write the rest at every checkpoint.
+  def test_a_light_checkpoint_holds_what_is_trained_and_resumes_exactly
+    optimizer = { kind: :adamw, lr: 0.05 }
+    all = batches
+    light = File.join(@dir, "light")
+    open = lambda do |&block|
+      Torobi::Session.open(config, weights: weights, optimizer:) do |s|
+        s.freeze!("m.l.bias")
+        block.call(s)
+      end
+    end
+
+    continuous = open.call { |s| s.run(all).then { state_of(s) } }
+    open.call { |s| s.run(all.first(5)).then { s.checkpoint!(light, light: true) } }
+    final = open.call do |s|
+      s.restore(light)
+      s.run(all.drop(5))
+      state_of(s)
+    end
+
+    saved = Torobi::Checkpoint.new(light).manifest["parameters"].to_h { |e| [e["path"], e["saved"]] }
+
+    assert_equal({ "m.l.weight" => true, "m.l.bias" => false }, saved)
+    continuous.each do |path, values|
+      values.each_with_index do |v, i|
+        assert_in_delta v, final.fetch(path)[i], 1e-6, "#{path}[#{i}]"
+      end
+    end
+  end
+
+  def test_a_light_checkpoint_is_refused_where_what_it_left_out_is_trained
+    optimizer = { kind: :adamw, lr: 0.05 }
+    light = File.join(@dir, "light")
+    Torobi::Session.open(config, weights: weights, optimizer:) do |s|
+      s.freeze!("m.l.bias")
+      s.run(batches(2))
+      s.checkpoint!(light, light: true)
+    end
+
+    Torobi::Session.open(config, weights: weights, optimizer:) do |s|
+      assert_raises(Torobi::Error) { s.restore(light) }
+      assert_equal 0, s.step, "nothing was restored"
+    end
+  end
+
   def test_an_optimizer_without_slots_writes_none
     Torobi::Session.open(config, weights: weights, optimizer: { kind: :sgd, lr: 0.1 }) do |s|
       s.run(batches(2))

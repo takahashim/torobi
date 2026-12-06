@@ -594,12 +594,18 @@ impl Session {
     /// Writes the run's state and returns where it landed. `run` is the
     /// caller's own record (epoch, batch position, sampler state) as JSON;
     /// the engine writes it verbatim and never reads it.
-    fn save(ruby: &Ruby, rb_self: &Self, dir: String, run: String) -> Result<String, Error> {
-        rb_self.with_engine(ruby, |engine| engine.save(&dir, &run))
+    fn save(
+        ruby: &Ruby,
+        rb_self: &Self,
+        dir: String,
+        run: String,
+        light: bool,
+    ) -> Result<String, Error> {
+        rb_self.with_engine(ruby, |engine| engine.save_as(&dir, &run, light))
     }
 
-    /// Writes one model's parameters as an HF-compatible fp32 safetensors
-    /// file. Returns [[old_path, new_path], ...] so the caller can write
+    /// Writes one model's parameters as an HF-compatible safetensors
+    /// file (`dtype`: "f32", "bf16" or "f16"). Returns [[old_path, new_path], ...] so the caller can write
     /// metadata that names what was saved. `merge` is an adapter's scale
     /// (`alpha / rank`) to fold it into the weights, or nil.
     fn export_model(
@@ -608,9 +614,10 @@ impl Session {
         model: String,
         dir: String,
         merge: Option<f64>,
+        dtype: String,
     ) -> Result<RArray, Error> {
         let merge = merge.map(|scale| scale as f32);
-        let pairs = rb_self.with_engine(ruby, |engine| engine.export_model(&model, &dir, merge))?;
+        let pairs = rb_self.with_engine(ruby, |engine| engine.export_model_as(&model, &dir, merge, &dtype))?;
         Self::pairs(ruby, pairs)
     }
 
@@ -994,8 +1001,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     class.define_method("accumulated", method!(Session::accumulated, 0))?;
     class.define_method("discard", method!(Session::discard, 0))?;
     class.define_method("evaluate", method!(Session::evaluate, 1))?;
-    class.define_method("save", method!(Session::save, 2))?;
-    class.define_method("export_model", method!(Session::export_model, 3))?;
+    class.define_method("save", method!(Session::save, 3))?;
+    class.define_method("export_model", method!(Session::export_model, 4))?;
     class.define_method("export_adapter", method!(Session::export_adapter, 2))?;
     class.define_method("restore", method!(Session::restore, 1))?;
     class.define_method("close", method!(Session::close, 0))?;

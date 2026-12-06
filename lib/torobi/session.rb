@@ -127,7 +127,8 @@ module Torobi
       # (docs/plan.md section 11.2).
       provenance = Provenance.of(config, dataset:, optimizer:, seed:)
       journal ||= Journal.new(provenance, io:) if io
-      session = new(native, journal:, provenance:, loss: config.loss?, observer:)
+      session = new(native, journal:, provenance:, loss: config.loss?,
+                            random: config.random?, observer:)
       # What it was opened with is the header's provenance; this marks when.
       journal&.note(step: 0, event: "opened")
       return session unless block_given?
@@ -141,8 +142,9 @@ module Torobi
       end
     end
 
-    def initialize(native, journal: nil, provenance: nil, loss: true, observer: nil)
+    def initialize(native, journal: nil, provenance: nil, loss: true, random: false, observer: nil)
       @native = native
+      @random = random
       @journal = journal
       @provenance = provenance
       @loss = loss
@@ -154,6 +156,10 @@ module Torobi
     # declares no objective has none, and everything that would move
     # something refuses rather than inventing one (`GraphConfig#loss?`).
     def loss? = @loss
+
+    # Whether a graph of this run draws randomness (a `dropout`), so that
+    # two passes over one batch differ. What a gradient cache refuses.
+    def random? = @random
 
     # What this session is recording into, if anything.
     attr_reader :journal
@@ -445,13 +451,21 @@ module Torobi
     # This is not a checkpoint: no optimizer state, no RNG, no counters.
     # It is the shape a run produces for serving, and `checkpoint!` is the
     # shape it produces for itself.
-    def export_model!(dir, from: nil, model: nil, pooling: nil, pooling_dim: nil, merge: nil)
+    def export_model!(dir, from: nil, model: nil, pooling: nil, pooling_dim: nil, merge: nil,
+                      dtype: :f32)
+      dtype = Export.dtype_named(dtype)
       paths = @native.parameter_paths
       model = (model || Export.sole_model(paths)).to_s
       scale = merge && Export.scale_of(merge)
       Export.refuse_adapted!(model, paths) unless scale
       atomically do
-        written = @native.export_model(model, dir.to_s, scale)
+        originals = merge_token_rows(model, paths, merge)
+        begin
+          written = @native.export_model(model, dir.to_s, scale, dtype)
+        ensure
+          # The run goes on as it was: the rows are in the file, and are not in the run twice.
+          originals.each { |path, table| put(path, table) }
+        end
         carried = Export.new(dir, from:, pooling:, pooling_dim:).publish
         # Last, so that a record of an export is a record of one that is
         # on disk whole.
@@ -476,13 +490,68 @@ module Torobi
     def export_adapter!(dir, adapter:, model: nil, base: nil, task_type: nil)
       paths = @native.parameter_paths
       model = (model || Export.sole_model(paths)).to_s
-      config = Export.adapter_config(adapter, base:, task_type:)
+      rows = Export.token_rows(paths, model)
+      modules = rows.map(&:first)
+      config = Export.adapter_config(adapter, base:, task_type:, token_modules: modules)
       atomically do
         written = @native.export_adapter(model, dir.to_s)
-        Export.write_adapter_config(dir, adapter, base:, task_type:)
+        add_token_rows(dir, adapter, rows)
+        Export.write_adapter_config(dir, adapter, base:, task_type:, token_modules: modules)
         @journal&.note(step: @native.step, event: "exported_adapter", model:,
                        paths: written.map(&:last), config:)
         written.to_h
+      end
+    end
+
+    # Reads an adapter PEFT saved (`export_adapter!` is one, so is any
+    # PEFT's) into the run's own: the other half of passing one on.
+    #
+    #   Session.open(config, pretrained: { m: base }, fresh: adapter.fresh(config)) do |s|
+    #     s.import_adapter!("out/adapter", adapter:)
+    #
+    # The run has declared its adapter (`adapter:` is the `Torobi::LoRA`
+    # the graph was built with) and `fresh:` made the matrices from their
+    # initializers; this puts the saved ones in their place. **The adapter
+    # given is held to what the file says**: the scale `alpha / rank` is in
+    # the graph, so a file trained at another rank or alpha, or on other
+    # linears, would load and compute something else. A matrix the file
+    # lacks, or one it has that the graph does not, is refused with its
+    # name, and nothing is written until every name has been checked.
+    #
+    # Returns the paths written. The dropout is not compared: it is how an
+    # adapter was trained, not what it is.
+    def import_adapter!(dir, adapter:, model: nil)
+      unless adapter.is_a?(LoRA)
+        raise ArgumentError,
+              "adapter: is the Torobi::LoRA the graph was built with, got #{adapter.inspect}"
+      end
+
+      paths = @native.parameter_paths
+      model = (model || Export.sole_model(paths)).to_s
+      file = AdapterFile.read(dir)
+      Export.check_same_adapter!(adapter, file.lora, dir)
+
+      declared = paths.select { |path| path.start_with?("#{model}.") && LoRA.adapted?(path) }
+                      .to_h { |path| [path.delete_prefix("#{model}."), path] }
+      Export.check_same_matrices!(declared.keys, file.tensors.keys, dir)
+      # Every shape before any write, so that a refusal leaves the run as it was.
+      file.tensors.each do |name, tensor|
+        held = fetch(declared.fetch(name)).shape
+        next if held == tensor.shape
+
+        raise ConfigError,
+              "#{name} in #{dir} is #{tensor.shape.inspect}, and this run's is #{held.inspect}"
+      end
+
+      atomically do
+        file.tensors.map do |name, tensor|
+          if name.end_with?(".#{LoRA.rows_name}")
+            tensor = rows_as_difference(declared.fetch(name), tensor,
+                                        adapter)
+          end
+          put(declared.fetch(name), tensor)
+          declared.fetch(name)
+        end
       end
     end
 
@@ -497,10 +566,18 @@ module Torobi
     # records what it is told, verbatim, and hands it back on restore.
     #
     #   s.checkpoint!("run/000200", at: { epoch: 2, batch: 1_400 })
-    def checkpoint!(dir, at: nil)
+    #
+    # `light: true` writes the trained parameters and the optimizer's state
+    # for them, and not the rest: a LoRA run's checkpoint is its adapter's
+    # few megabytes, not the model again. `restore` puts those back and
+    # leaves every other parameter as this session was opened with, so the
+    # session must be opened on the same weights; the shape and type of
+    # each left out is still checked. Whether a checkpoint is light is in
+    # its manifest (`parameters[].saved`).
+    def checkpoint!(dir, at: nil, light: false)
       record = { "provenance" => @provenance&.to_h, "position" => stringify(at) }.compact
       written = atomically do
-        path = @native.save(dir.to_s, JSON.generate(record))
+        path = @native.save(dir.to_s, JSON.generate(record), light)
         @journal&.checkpoint(path:, step: @native.step)
         Checkpoint.new(path)
       end
@@ -700,6 +777,55 @@ module Torobi
     #
     # What it costs in responsiveness is bounded by one step, which is the
     # granularity a span is interruptible at anyway.
+    # An adapter that trains rows of a table writes them into the adapter file as PEFT does:
+    # the table's rows with the difference added, which is what PEFT's
+    # `trainable_tokens_delta` holds.
+    def add_token_rows(dir, adapter, rows)
+      return if rows.empty?
+
+      unless adapter.tokens?
+        raise ConfigError,
+              "the model trains rows (#{rows.map(&:first).join(", ")}) and the adapter given " \
+              "trains none"
+      end
+
+      written = rows.map do |name, delta_path, table_path|
+        delta = fetch(delta_path)
+        trained = Export.with_rows_added(fetch(table_path), adapter.tokens, delta)
+        [name, delta.shape, Export.rows_of(trained, adapter.tokens).flatten]
+      end
+      Export.add_token_rows_to_adapter(dir, written)
+    end
+
+    # PEFT's file holds the rows themselves, and this run holds them as a difference from the
+    # table's.
+    def rows_as_difference(delta_path, tensor, adapter)
+      table = fetch("#{delta_path.delete_suffix(".#{LoRA.rows_name}")}.weight")
+      original = Export.rows_of(table, adapter.tokens).flatten
+      saved = tensor.bytes.unpack("e*")
+      TensorData.new(tensor.shape, saved.each_with_index.map { |v, i| v - original[i] }.pack("e*"))
+    end
+
+    # Writes what an adapter's rows are into the tables they are rows of, for a merged export,
+    # and returns the tables as they were, to be put back.
+    def merge_token_rows(model, paths, merge)
+      rows = Export.token_rows(paths, model)
+      return {} if rows.empty?
+
+      unless merge.is_a?(LoRA) && merge.tokens?
+        raise ConfigError,
+              "model #{model.inspect} trains rows of a table, which a merge needs the adapter " \
+              "for " \
+              "(merge: the Torobi::LoRA, not its scale): it is what knows which rows they are"
+      end
+
+      rows.to_h do |_, delta_path, table_path|
+        table = fetch(table_path)
+        put(table_path, Export.with_rows_added(table, merge.tokens, fetch(delta_path)))
+        [table_path, table]
+      end
+    end
+
     def atomically(&)
       Thread.handle_interrupt(Object => :never, &)
     end

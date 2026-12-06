@@ -23,6 +23,17 @@ pub fn split(key: &Array, num: i32) -> Result<(Array, Array)> {
     Ok((keys.take_axis(Array::from_i32(0)?, 0)?, keys.take_axis(Array::from_i32(1)?, 0)?))
 }
 
+/// The `part`th key of `key` (`part` of 1 or more): split `part + 2` ways and take the
+/// last. Another key for each part of a step that is accumulated, so that the parts do not
+/// all draw the masks the step's first one draws. Not the second of a two-way split, which is
+/// the draw a pass makes for its own first random op.
+pub fn part(key: &Array, part: i32) -> Result<Array> {
+    let keys = Array::on_stream("mlx_random_split_num", |res, s| unsafe {
+        sys::mlx_random_split_num(res, key.as_raw(), part + 2, s)
+    })?;
+    keys.take_axis(Array::from_i32(part + 1)?, 0)
+}
+
 /// Uniform on [lower, upper), in `T`'s dtype.
 pub fn uniform<T: ArrayElement>(lower: f32, upper: f32, shape: &[i32], key: &Array) -> Result<Array> {
     let (lower, upper) = (Array::from_f32(lower)?, Array::from_f32(upper)?);

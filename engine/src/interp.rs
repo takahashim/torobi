@@ -828,6 +828,7 @@ mod tests {
     /// said bf16, and the engine computed the rest of the model in f32
     /// (2026-11-09).
     #[test]
+    #[allow(clippy::type_complexity)]
     fn a_bf16_value_stays_bf16_through_every_op_that_adds_a_number_of_its_own() {
         use crate::backend::Dtype;
         use serde_json::json;

@@ -181,10 +181,15 @@ impl<B: Backend> SessionCore<B> {
     pub(crate) fn accumulate(&mut self, batch: &Batch) -> Result<f32> {
         self.trains()?;
         let fields = self.plan.bind(&self.backend, batch)?;
+        let part = self.state.part_rng()?;
+        let pass = match &part {
+            Some(rng) => self.state.pass_with(rng),
+            None => self.state.pass(),
+        };
         let (loss, grads, tapped) = executor::differentiate(
             &self.backend,
             &self.plan,
-            self.state.pass(),
+            pass,
             &fields,
             &self.taps,
         )?;
@@ -335,7 +340,11 @@ impl<B: Backend> SessionCore<B> {
     /// (docs/plan.md section 11.2). `run` is the caller's own record
     /// (epoch, batch position, sampler state), written verbatim.
     pub(crate) fn save(&self, dir: &str, run: &str) -> Result<String> {
-        self.state.save(&self.plan, dir, run)
+        self.save_as(dir, run, false)
+    }
+
+    pub(crate) fn save_as(&self, dir: &str, run: &str, light: bool) -> Result<String> {
+        self.state.save_as(&self.plan, dir, run, light)
     }
 
     /// Writes one model's parameters as an HF-compatible fp32 safetensors
@@ -355,6 +364,18 @@ impl<B: Backend> SessionCore<B> {
             dir,
             merge,
         )
+    }
+
+    /// [`Self::export_model`] with the weights stored as `dtype` ("f32", "bf16" or "f16").
+    pub(crate) fn export_model_as(
+        &self,
+        model: &str,
+        dir: &str,
+        merge: Option<f32>,
+        dtype: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let dtype = crate::export::dtype_named(dtype)?;
+        crate::export::write_as(&self.backend, &self.plan, self.state.params(), model, dir, merge, dtype)
     }
 
     /// Writes one model's adapter alone, as PEFT names it.
@@ -662,13 +683,28 @@ impl<B: Backend> Session<B> {
     /// Writes the run's state and the description it belongs to. Atomic.
     /// `run` is the caller's own record, written verbatim.
     pub fn save(&self, dir: &str, run: &str) -> Outcome<String> {
-        self.gated(|core| core.save(dir, run))
+        self.save_as(dir, run, false)
+    }
+
+    pub fn save_as(&self, dir: &str, run: &str, light: bool) -> Outcome<String> {
+        self.gated(|core| core.save_as(dir, run, light))
     }
 
     /// Writes one model's parameters as an HF-compatible fp32 safetensors
     /// file, stripping the GraphConfig model name from each path.
     pub fn export_model(&self, model: &str, dir: &str, merge: Option<f32>) -> Outcome<Vec<(String, String)>> {
         self.gated(|core| core.export_model(model, dir, merge))
+    }
+
+    /// [`Self::export_model`] with the weights stored as `dtype` ("f32", "bf16" or "f16").
+    pub fn export_model_as(
+        &self,
+        model: &str,
+        dir: &str,
+        merge: Option<f32>,
+        dtype: &str,
+    ) -> Outcome<Vec<(String, String)>> {
+        self.gated(|core| core.export_model_as(model, dir, merge, dtype))
     }
 
     /// Writes one model's adapter alone, as PEFT names it.
@@ -1312,6 +1348,30 @@ mod evaluation_tests {
             drawn.iter().any(|l| (l - 1.0).abs() > 1e-6),
             "a training pass should sample dropout: {drawn:?}"
         );
+    }
+
+    #[test]
+    fn the_parts_of_an_accumulated_step_draw_other_masks() {
+        let (config, weights) = fixtures::with_dropout(0.5);
+        let batch = fixtures::batch_x(&[1.0; 16]);
+
+        // The same batch as every part, so a difference in what each one reads is the mask.
+        let mut session = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        let parts: Vec<f32> = (0..6).map(|_| session.accumulate(&batch).unwrap()).collect();
+        let first = parts[0];
+        assert!(
+            parts.iter().any(|loss| (loss - first).abs() > 1e-6),
+            "every part drew the first one's mask: {parts:?}"
+        );
+
+        // The first part is the step's own key, as a step of one part has always drawn.
+        let mut alone = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        assert_eq!(alone.accumulate(&batch).unwrap(), first);
+
+        // And a run that is opened again draws the same parts.
+        let mut again = Session::open(&config, Weights::Inline(&weights)).unwrap();
+        let repeated: Vec<f32> = (0..6).map(|_| again.accumulate(&batch).unwrap()).collect();
+        assert_eq!(parts, repeated);
     }
 
     #[test]

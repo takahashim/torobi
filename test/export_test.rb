@@ -101,6 +101,51 @@ class ExportTest < Minitest::Test
     assert_equal "F32", tensors["l.weight"][:dtype]
   end
 
+  # What a merged decoder needs from its source: the config that says which
+  # tokens end a reply, and the chat template, in either of the places one lives.
+  def decoder_source
+    dir = File.join(@dir, "decoder")
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, "config.json"),
+               %({"architectures":["Qwen2ForCausalLM"],"hidden_size":#{DIM},"model_type":"qwen2"}))
+    File.write(File.join(dir, "tokenizer.json"), '{"version":"1.0"}')
+    File.write(File.join(dir, "vocab.json"), "{}")
+    File.write(File.join(dir, "merges.txt"), "#version: 0.2")
+    File.write(File.join(dir, "added_tokens.json"), '{"<|im_end|>":151645}')
+    File.write(File.join(dir, "generation_config.json"), '{"eos_token_id":[151645,151643]}')
+    File.write(File.join(dir, "chat_template.jinja"), "{{ messages }}")
+    dir
+  end
+
+  def test_a_decoder_carries_its_generation_config_and_chat_template
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source)
+
+    %w[config.json tokenizer.json vocab.json merges.txt added_tokens.json generation_config.json
+       chat_template.jinja model.safetensors].each do |name|
+      assert_path_exists File.join(out, name), "#{name} is missing"
+    end
+    assert_equal '{"eos_token_id":[151645,151643]}',
+                 File.read(File.join(out, "generation_config.json"))
+  end
+
+  def test_a_decoder_is_not_described_as_an_embedder
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source)
+
+    %w[modules.json 1_Pooling/config.json config_sentence_transformers.json].each do |name|
+      refute_path_exists File.join(out, name), "#{name} describes pooling, and a decoder has none"
+    end
+  end
+
+  def test_asking_for_a_pooling_describes_one_even_for_a_decoder
+    out = File.join(@dir, "out")
+    trained(out, from: decoder_source, pooling: :mean, pooling_dim: DIM)
+
+    assert_path_exists File.join(out, "modules.json")
+    assert_path_exists File.join(out, "1_Pooling", "config.json")
+  end
+
   # Not written by this code, so that keys it does not know about survive.
   def test_the_source_pooling_travels_whole
     out = File.join(@dir, "out")
@@ -325,6 +370,40 @@ class ExportTest < Minitest::Test
     assert_equal [6.5, 13.0], tensors["head.weight"][:data]
   end
 
+  # A model is written as the dtype asked for, rounded once: half the size in bf16 or f16, what a
+  # published checkpoint usually is. 6.5 and 13 are exact in both.
+  def test_a_merged_model_can_be_written_as_bf16_or_f16
+    adapter, config, params = adapted
+    sizes = {}
+    { f32: "F32", bf16: "BF16", f16: "F16" }.each do |dtype, name|
+      out = File.join(@dir, "merged-#{dtype}")
+      Torobi::Session.open(config, weights: { params: }) do |s|
+        s.export_model!(out, merge: adapter, pooling: :mean, pooling_dim: 2, dtype:)
+      end
+      file = File.join(out, "model.safetensors")
+      header_length = File.binread(file, 8).unpack1("Q<")
+      header = JSON.parse(File.binread(file)[8, header_length])
+
+      assert_equal name, header["head.weight"]["dtype"], dtype.to_s
+      sizes[dtype] = File.size(file) - 8 - header_length
+    end
+
+    assert_operator sizes[:bf16], :<, sizes[:f32]
+    assert_equal sizes[:bf16], sizes[:f16]
+  end
+
+  def test_the_dtype_a_model_is_written_as_is_one_of_three
+    adapter, config, params = adapted
+    Torobi::Session.open(config, weights: { params: }) do |s|
+      error = assert_raises(Torobi::ConfigError) do
+        s.export_model!(File.join(@dir, "x"), merge: adapter, pooling: :mean, pooling_dim: 2,
+dtype: :int8)
+      end
+
+      assert_match(/f32, :bf16 or :f16/, error.message)
+    end
+  end
+
   def test_the_adapter_alone_is_written_as_peft_reads_it
     adapter, config, params = adapted
     out = File.join(@dir, "adapter")
@@ -382,7 +461,10 @@ task_type: :CAUSAL_LM)
     assert_in_delta(16.0, config["lora_alpha"])
     assert_equal %w[q_proj v_proj], config["target_modules"]
     assert_equal "CAUSAL_LM", config["task_type"]
-    assert_in_delta(0.0, config["lora_dropout"], 0.001, "a Torobi::LoRA has no dropout")
+    assert_in_delta(0.0, config["lora_dropout"], 0.001, "no dropout unless one is asked for")
+    asked = Torobi::Export.adapter_config(Torobi::LoRA.new(rank: 4, on: "q_proj", dropout: 0.05))
+
+    assert_in_delta(0.05, asked["lora_dropout"], 1e-9, "PEFT's lora_dropout is the adapter's own")
     assert_equal "none", config["bias"]
     assert_nil Torobi::Export.adapter_config(adapter)["base_model_name_or_path"]
   end

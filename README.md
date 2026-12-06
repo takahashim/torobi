@@ -240,7 +240,7 @@ only a window of the recent past. It declares exactly what gemma-3-270m
 holds, and its numbers agree with transformers as closely as the family
 above does.
 
-The version is 0.0.1 and the API still moves.
+The version is 0.1.2 and the API still moves.
 
 ## License
 

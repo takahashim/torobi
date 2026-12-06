@@ -3902,3 +3902,81 @@ moment が f32 なので、bf16 のパラメータは 1 回目の step で f32 �
 更新は f32 で計算してパラメータの dtype に戻し、moment は最初から f32 で持つ(bf16 の 8 bit
 では平均を取れない。どのみち 1 step 目で f32 になっていた)。QLoRA の比較の run では、bf16 の
 adapter が 1 step 目から f32 で学習していたことになる。
+
+### 15.78 LoRA に dropout を足した。累積の各 part は別のマスクを引く(2026-11-29)
+
+§15.50 は adapter に dropout を入れなかった。PEFT にはあるが LoRA の意味の一部ではなく、乱数を
+引くグラフは 2 度 back-propagate できない(`GradCache`)ためだった。rpeft(Ruby の LoRA
+fine-tuning、`lora_dropout` の既定は 0.05)を Python なしで動かすには、その値を無視するか断るかを
+決めずに済ませたい。`Torobi::LoRA.new(dropout:)` を足した。既定は 0 で、0 のときはグラフに何も
+足さない(digest も変わらない)。
+
+- adapter の入力を f32 に広げた後、`A` に読ませる前に `dropout` を掛ける(PEFT の
+  `lora_B(lora_A(dropout(x)))`)。f32 で掛けるので bf16 のモデルや QLoRA でも §15.77 の dtype の検査に触れない。
+  adapter された linear ごとに別のマスク。評価と推論は乱数を渡さないので素通し(これは前からの engine の性質)。
+- `Export.adapter_config` の `lora_dropout` が実際の値になった(以前は 0.0 固定)。
+- **`GradCache` は dropout のあるグラフを断る。** 各 part を 2 度エンコードして 2 度が一致するのが前提なので、
+  コメントに書いてあるだけだった条件をコードにした(`GraphConfig#random?`、`Session#random?`)。
+  LoRA に dropout を付けると破るのが簡単になるので。
+- **既存の問題を 1 つ直した**: 勾配の累積(`accumulate`)の各 part は、その step の乱数をそのまま使っていた。
+  乱数は step を進めるときにしか進まないので、1 つの batch を 4 つに分けると 4 つとも同じマスクを引いた
+  (形が同じならビット単位で同じ)。dropout を使う人がいなかったので表に出ていなかった。2 つ目以降の part は
+  step の鍵と何個目かから別の鍵を作る(`mlxc::random::part`、`State::part_rng`)。1 つ目は step の鍵のままなので、
+  1 part の step は以前と同じで、再開した run が通しの run と同じマスクを引く性質も保たれる。PEFT / HF Trainer は
+  part ごとに別のマスクを引く。16 GB の Mac で rpeft の既定(batch 4、max_length 512)を回すと累積が要るはずで、
+  まさにこの使い方になる。
+- 確認: Rust のテスト `the_parts_of_an_accumulated_step_draw_other_masks`(修正を外すと落ちる、戻すと通る)。
+  Ruby のテスト 4 つ(0 のグラフが変わらない、範囲、評価は素通しで学習は毎回別のマスク、`GradCache` の拒否)と、
+  書き出した config の値。PEFT の乱数とは作り方が違うので、同じマスクにはならない。
+
+### 15.79 adapter が埋め込みの行を学習する。`LoRA.new(tokens:)`(2026-11-29)
+
+rpeft(Ruby の LoRA fine-tuning)は、base モデルを messages で学習するとき、chat template の終わりのトークン(`<|im_end|>`)の埋め込みの行も学習する
+(PEFT の `trainable_token_indices`)。LoRA だけでは、base が一度も出さなかったそのトークンを出すようにならないためで、返答が終わらなくなる。
+rpeft-torobi は、torobi にこれが無いので、その場合を断っていた(docs/rpeft-torobi.md §5.5)。
+
+- **行は「テーブルの行 + 差分」で持つ。** PEFT は行そのもの(`trainable_tokens_delta`、テーブルの行で初期化)を学習し、merge は置き換える(`index_copy`)。
+  こちらは差分を 0 で初期化して、チェックポイントから行を写さずに始められるようにした。境界(adapter の書き出しと読み込み)で変換する。
+- **グラフの中だけで作る。engine には 1 行も足していない(書き出しでの除外を除いて)。** 入力の id と行のトークンが一致するかは `relu(1 - |id - token|)`
+  (整数では一致で 1、他で 0)で作り、`reshape`、`mul`、`slice`、`add` で足す。出力側は、隠れ状態と差分の積を、そのトークンの列(`[vocab]` の連番 `token_columns`
+  との同じ式)に足す。バッチに足すのは、その連番(`Llama.batch(config, rows, seq:, adapter:)` が入れる)だけ。
+- **tied のときは同じパラメータを入力と出力で読む**(`parameter` で 2 回)。untied のときは出力層に別の差分(`lm_head.trainable_tokens_delta`)を持つ。rpeft の
+  `_token_rows` と同じ規則。
+- **確認の中心**: 差分を足したグラフの logits が、テーブルの行を直接置き換えたモデル(adapter なしで読んだもの)の logits と、tied でも untied でも 1e-5 で一致する。
+  差分 0 なら、足さないモデルと完全に同じ。学習は行とアダプタだけを動かし、テーブルは動かさない。
+- **書き出し**: `export_adapter!` は PEFT の形(`base_model.model.<module>.token_adapter.trainable_tokens_delta`、テーブルの行 + 差分)を adapter_model.safetensors に足し、
+  `adapter_config.json` に `trainable_token_indices` を書く(tied は id の列、untied は module 名 → id)。`export_model!(merge: adapter)` は、行を書き出す前にテーブルに足し、
+  書き出した後で元に戻す(run は続けられる)。モデルの safetensors に delta は入らない(engine の `export_model` が除く)。merge に数値の scale だけを渡すと断る。
+- **まだ**: adapter の読み込み(`import_adapter!`)で行を読む(`adapter-import` ブランチの後)。bf16 のテーブルへの `put`。
+
+### 15.80 merge 済みのモデルを bf16 / f16 で書き出せる(2026-11-29)
+
+`export_model!` は全パラメータを f32 にして書いていた(§15.50 の merge も)。bf16 の base でも、merge 済みは f32 になり、大きさが 2 倍になる(0.5B で 2 GB、7B で 30 GB)。
+rpeft の `merge_and_unload` は `dtype="auto"` で base の型のまま書く。`export_model!(dir, dtype: :bf16)`(`:f32` が既定、`:f16` も)で、engine が型を
+変えて書く。merge は f32 で計算してから、書く型に **1 回だけ**丸める。
+
+- engine: `export::write_as(…, dtype)`(`write` は f32 でそれを呼ぶ)と、名前から型を引く `dtype_named`、Session の `export_model_as`、拡張の `export_model` が 4 引数に。
+- 検査: Rust で 3 つの型(型が読み戻した配列の dtype、値は 6.5 と 11 が 3 つの型で正確)、Ruby で書いたファイルのヘッダの dtype と、bf16 と f16 のデータの大きさが等しく f32 より小さいこと、
+  3 つ以外の型を断ること。
+
+### 15.81 軽いチェックポイント(2026-11-29)
+
+rpeft-torobi の LoRA 学習では、学習するのは LoRA の行列(数 MB)だけだが、`checkpoint!` は全パラメータを書く。
+0.5B で約 1 GB、5 回の保存でディスクが溢れかけた。
+
+`checkpoint!(dir, light: true)` は学習中のパラメータとそのオプティマイザ状態だけを書く。
+manifest の `parameters[].saved` に書いたかどうかを残す(無いものは書いたとみなすので、既存のチェックポイントはそのまま読める)。
+
+`restore` は書かれなかったパラメータをセッションが開かれたときのまま残す。
+形と dtype は manifest と突き合わせる。
+値そのものは検証できないので、同じ重みでセッションを開くのは呼び手の責任とした(config の digest は重みを含まない)。
+書かなかったパラメータがこのセッションで学習対象なら拒否する(モーメントの帰る先がない)。
+
+### 15.82 トークン行つきのアダプタを読み戻す(2026-11-29)
+
+15.79 で書き出せるようになった `trainable_token_indices` を、`AdapterFile` と `import_adapter!` が読む。
+`trainable_token_indices` はリストでも dict(モジュール名ごと)でもよい。
+PEFT のファイルには差分ではなく置き換えた行そのもの(`token_adapter.trainable_tokens_delta`)が入っているので、
+セッションが持つ差分(表の行との差)に直して取り込む。
+宣言したアダプタのトークンがファイルと違えば、rank や alpha と同じく拒否する。
+`lora_dropout` も `LoRA#dropout` に読む。

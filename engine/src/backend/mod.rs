@@ -364,6 +364,11 @@ pub enum Prim {
     // --- randomness: the key is a value like any other ---
     /// `[key]`: one half of a key split in two, `0` or `1`.
     SplitKey(u8),
+    /// `[key]`: the key part `n` (from 1) of an accumulated step draws
+    /// with, distinct from the step's own and from every other part's;
+    /// a function of the two alone, so a resumed run draws what a
+    /// continuous one would (`TrainState::part_rng`).
+    PartKey(u32),
     /// `[key, like]`: `true` with probability `p`, in `like`'s shape.
     Bernoulli {
         p: f32,

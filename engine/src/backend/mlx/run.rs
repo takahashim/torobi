@@ -227,6 +227,7 @@ pub(super) fn apply(prim: &Prim, ins: &[&Array]) -> Result<Array> {
             )?
         }
 
+        Prim::PartKey(n) => super::mlxc::random::part(ins[0], *n as i32)?,
         Prim::SplitKey(which) => {
             let (first, second) = super::mlxc::random::split(ins[0], 2)?;
             if *which == 0 {

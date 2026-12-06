@@ -47,6 +47,10 @@ module Torobi
       vocab.json
       merges.txt
       spiece.model
+      added_tokens.json
+      generation_config.json
+      chat_template.jinja
+      chat_template.json
     ].freeze
 
     # Where the pooling module's own configuration lives.
@@ -139,8 +143,129 @@ module Torobi
             "write the adapter alone with export_adapter!."
     end
 
+    # The rows an adapter trains, where a session holds them: `[module, delta, table]` for each,
+    # as session paths ("m.model.embed_tokens", "m.model.embed_tokens.trainable_tokens_delta",
+    # "m.model.embed_tokens.weight").
+    def self.token_rows(paths, model)
+      suffix = ".#{LoRA.rows_name}"
+      paths.select { |path| path.start_with?("#{model}.") && path.end_with?(suffix) }.map do |delta|
+        owner = delta.delete_suffix(suffix)
+        [owner.delete_prefix("#{model}."), delta, "#{owner}.weight"]
+      end
+    end
+
+    # The rows of `table` (a TensorData of [vocab, dim]) that are `tokens`, as arrays of floats.
+    def self.rows_of(table, tokens)
+      dim = table.shape.last
+      tokens.map do |token|
+        offset = token * dim * 4
+        if offset + (dim * 4) > table.bytes.bytesize
+          raise ConfigError, "token #{token} is not in a table of #{table.shape.first} rows"
+        end
+
+        table.bytes.byteslice(offset, dim * 4).unpack("e*")
+      end
+    end
+
+    # `table` with its `tokens` rows made what they are plus `delta`'s rows.
+    def self.with_rows_added(table, tokens, delta)
+      dim = table.shape.last
+      bytes = table.bytes.dup
+      rows_of(table, tokens).each_with_index do |row, i|
+        added = delta.bytes.byteslice(i * dim * 4, dim * 4).unpack("e*")
+        bytes[tokens[i] * dim * 4, dim * 4] = row.zip(added).map { |a, b| a + b }.pack("e*")
+      end
+      TensorData.new(table.shape, bytes)
+    end
+
+    # The rows as PEFT saves them (`token_adapter.trainable_tokens_delta`): the rows themselves,
+    # as they are after training. Added to the file the engine wrote beside the matrices.
+    def self.add_token_rows_to_adapter(dir, rows)
+      path = File.join(dir, "adapter_model.safetensors")
+      tensors = read_safetensors(path)
+      rows.each do |name, shape, values|
+        tensors["base_model.model.#{name}.token_adapter.#{LoRA.rows_name}"] =
+          [shape, values.pack("e*")]
+      end
+      write_safetensors(path, tensors)
+    end
+
+    # Float32 tensors only, which is what the engine writes and what is written back:
+    # `{ name => [shape, bytes] }`.
+    def self.read_safetensors(path)
+      ModelFiles::Safetensors.read(path).to_h do |name, (dtype, shape, bytes)|
+        unless dtype == "F32"
+          raise ConfigError,
+                "#{path}: #{name} is #{dtype}; an adapter the engine writes is F32"
+        end
+
+        [name, [shape, bytes]]
+      end
+    end
+
+    # (as PEFT writes it: the format named in the metadata, which
+    # `safetensors` loaders for PyTorch read)
+    def self.write_safetensors(path, tensors)
+      ModelFiles::Safetensors.write(
+        path,
+        tensors.transform_values { |(shape, bytes)| ["F32", shape, bytes] },
+        metadata: { "format" => "pt" }
+      )
+    end
+
+    # That the adapter a run declared is the one a file holds: the rank,
+    # the alpha (which is the scale), and the linears. The graph has them
+    # built in, so a file that differs would be read as the wrong function.
+    def self.check_same_adapter!(declared, saved, dir)
+      differences = []
+      unless saved.rank == declared.rank
+        differences << "rank #{saved.rank} (declared #{declared.rank})"
+      end
+      unless saved.alpha == declared.alpha
+        differences << "lora_alpha #{saved.alpha} (declared #{declared.alpha})"
+      end
+      unless saved.on.sort == declared.on.sort
+        differences << "target_modules #{saved.on.sort.inspect} " \
+                       "(declared #{declared.on.sort.inspect})"
+      end
+      unless saved.tokens.sort == declared.tokens.sort
+        differences << "trainable_token_indices #{saved.tokens.sort.inspect} " \
+                       "(declared #{declared.tokens.sort.inspect})"
+      end
+      return if differences.empty?
+
+      raise ConfigError,
+            "the adapter in #{dir} is not the one this run declared: #{differences.join(", ")}. " \
+            "The scale alpha / rank is part of the graph, so it would load as another function."
+    end
+
+    # That the matrices a file holds are exactly the ones a run declared.
+    def self.check_same_matrices!(declared, saved, dir)
+      missing = declared - saved
+      extra = saved - declared
+      return if missing.empty? && extra.empty?
+
+      said = []
+      unless missing.empty?
+        said << "missing from the file: #{missing.first(3).join(", ")}#{" ..." if missing.size > 3}"
+      end
+      unless extra.empty?
+        said << "not in this run: #{extra.first(3).join(", ")}#{" ..." if extra.size > 3}"
+      end
+      raise ConfigError, "the matrices in #{dir} are not this run's (#{said.join("; ")})"
+    end
+
     # What an adapter is multiplied by before it is added: a `LoRA`'s own
     # scale, or a number for whoever has only that.
+    # How a model's weights are stored: f32 (what the engine computes in), or bf16 or f16, which
+    # is half the size and what a published checkpoint usually is.
+    def self.dtype_named(dtype)
+      name = dtype.to_s
+      return name if %w[f32 bf16 f16].include?(name)
+
+      raise ConfigError, "a model is exported as :f32, :bf16 or :f16, got #{dtype.inspect}"
+    end
+
     def self.scale_of(merge)
       return merge.scale if merge.respond_to?(:scale)
       return Float(merge) if merge.is_a?(Numeric)
@@ -158,21 +283,21 @@ module Torobi
     # PEFT's word for what the model does ("CAUSAL_LM" for a decoder).
     # Both may be left out; PEFT then has to be told at load time.
     #
-    # What is not here is as deliberate: no dropout (`LoRA` has none), no
-    # bias (the adapter trains none), plain initialization, and the
-    # matrices' own dtype left to the file.
-    def self.adapter_config(adapter, base: nil, task_type: nil)
+    # What is not here is as deliberate: no bias (the adapter trains
+    # none), plain initialization, and the matrices' own dtype left to the
+    # file. The dropout is the adapter's own, as PEFT's `lora_dropout`.
+    def self.adapter_config(adapter, base: nil, task_type: nil, token_modules: nil)
       unless adapter.is_a?(LoRA)
         raise ArgumentError, "adapter: is a Torobi::LoRA, got #{adapter.inspect}"
       end
 
-      {
+      config = {
         "peft_type" => "LORA",
         "task_type" => task_type&.to_s,
         "base_model_name_or_path" => base&.to_s,
         "r" => adapter.rank,
         "lora_alpha" => adapter.alpha,
-        "lora_dropout" => 0.0,
+        "lora_dropout" => adapter.dropout,
         "target_modules" => adapter.on.to_a,
         "bias" => "none",
         "fan_in_fan_out" => false,
@@ -187,12 +312,26 @@ module Torobi
         "layers_pattern" => nil,
         "revision" => nil
       }
+      return config unless adapter.tokens?
+
+      # PEFT's `trainable_token_indices`: the ids alone say them for the embedding table (and an
+      # output layer tied to it), and a hash of module name to ids when the output layer has rows
+      # of its own.
+      config["trainable_token_indices"] =
+        if token_modules && token_modules.size > 1
+          token_modules.to_h do |m|
+            [m, adapter.tokens]
+          end
+        else
+          adapter.tokens
+        end
+      config
     end
 
     # Writes that config into `dir`, beside what the engine wrote, and
     # returns its path.
-    def self.write_adapter_config(dir, adapter, base: nil, task_type: nil)
-      config = adapter_config(adapter, base:, task_type:)
+    def self.write_adapter_config(dir, adapter, base: nil, task_type: nil, token_modules: nil)
+      config = adapter_config(adapter, base:, task_type:, token_modules:)
       FileUtils.mkdir_p(dir)
       path = File.join(dir, "adapter_config.json")
       File.write(path, "#{JSON.pretty_generate(config)}\n")
@@ -264,6 +403,8 @@ module Torobi
       # source that belongs to another model is worth saying so about,
       # rather than reporting whatever else is wrong downstream of it.
       check_widths(carried, widths)
+      return if decoder? && !@pooling.given?
+
       modules = File.exist?(path("modules.json")) ? nil : modules_json
       pooling = @pooling.config(carried) if @pooling.given? || carried.nil?
       described = File.exist?(path("config_sentence_transformers.json"))
@@ -316,6 +457,18 @@ module Torobi
             "no pooling config was written."
     end
 
+    # Whether what was carried is a language model that continues text
+    # (`Qwen2ForCausalLM`, ...) rather than one that embeds it. Nothing about
+    # pooling is true of one, so none is written for it: a `modules.json` and a
+    # `1_Pooling/` beside a decoder's weights would have sentence-transformers
+    # load a chat model as an embedder. Asking for a pooling says otherwise.
+    def decoder?
+      config = JSON.parse(File.read(path("config.json")))
+      Array(config["architectures"]).any? { |name| name.to_s.end_with?("ForCausalLM") }
+    rescue SystemCallError, JSON::ParserError
+      false
+    end
+
     # What the transformer's own config calls its hidden state, under
     # whichever of the three names its family uses.
     def hidden_size
@@ -329,9 +482,7 @@ module Torobi
     # dimensions.
     #
     # Enough to answer one question: is the pooled vector's width a width
-    # this model actually has? Reading the header is all it takes, and the
-    # header is the first thing in the file: eight bytes of length, then
-    # that many bytes of JSON.
+    # this model actually has? Reading the header is all it takes.
     #
     # A file that cannot be read raises rather than answering "no widths".
     # The engine reads an export back before returning (docs/plan.md
@@ -339,12 +490,10 @@ module Torobi
     # answer means every tensor is a scalar, which is a fact about the
     # model rather than a failure to look.
     def widths
-      header = File.open(path(WEIGHTS), "rb") do |io|
-        JSON.parse(io.read(io.read(8).unpack1("Q<")))
-      end
-      header.except("__metadata__")
-            .values.filter_map { |entry| Array(entry["shape"]).last }
-            .to_set
+      ModelFiles::Safetensors.read_header(path(WEIGHTS))
+                             .except("__metadata__")
+                             .values.filter_map { |entry| Array(entry["shape"]).last }
+                             .to_set
     end
 
     # The two modules a plain encoder is: the transformer, and the pooling

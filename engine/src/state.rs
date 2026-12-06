@@ -179,6 +179,31 @@ impl<B: Backend> TrainState<B> {
         }
     }
 
+    /// What a pass reads, with `rng` in place of the step's own: the key of a part that is
+    /// not the first of an accumulated step (`Self::part_rng`).
+    pub fn pass_with<'a>(&'a self, rng: &'a B::Value) -> Pass<'a, B::Value> {
+        Pass {
+            params: &self.params,
+            argnums: &self.argnums,
+            rng,
+        }
+    }
+
+    /// The key the next part to be accumulated draws with: the step's own for the first, so
+    /// that a step of one part is what it always was, and another for each after it. Without
+    /// that, every part of a batch split to fit in memory would draw the same dropout masks,
+    /// which is a regularizer a fraction as strong as the one asked for. A function of the
+    /// step's key and how many parts are waiting, so a resumed run draws what a continuous
+    /// one would.
+    pub fn part_rng(&self) -> Result<Option<B::Value>> {
+        match self.accumulated() {
+            0 => Ok(None),
+            n => Ok(Some(
+                self.backend.run(&Prim::PartKey(n as u32), &[&self.rng])?,
+            )),
+        }
+    }
+
     /// Which parameters autodiff differentiates now, as positions.
     /// Every parameter, in `Plan::paths` order.
     pub fn params(&self) -> &[B::Value] {
@@ -524,6 +549,11 @@ impl<B: Backend> TrainState<B> {
     /// (it is handed a batch, it does not fetch one), so they travel as
     /// JSON that is written verbatim and read back verbatim.
     pub fn save(&self, plan: &Plan, dir: &str, run: &str) -> Result<String> {
+        self.save_as(plan, dir, run, false)
+    }
+
+    /// [`TrainState::save`], and `light` writes the trained parameters only.
+    pub fn save_as(&self, plan: &Plan, dir: &str, run: &str, light: bool) -> Result<String> {
         // A checkpoint is a whole run record, and gradients waiting for a
         // step are not in it: restoring one would silently be a run that
         // had dropped half a batch. Refusing says so while the caller can
@@ -552,6 +582,7 @@ impl<B: Backend> TrainState<B> {
             rng: &self.rng,
             seed: self.seed,
             run,
+            light,
         };
         Ok(checkpoint::write(&self.backend, dir, state)?
             .display()

@@ -31,13 +31,17 @@ use crate::plan::{Model, Plan};
 /// adapt, as PEFT spells them and as `Torobi::LoRA` declares them.
 const LORA_A: &str = ".lora_A.weight";
 const LORA_B: &str = ".lora_B.weight";
+/// The rows an adapter trains of an embedding table or an output layer (`trainable_token_indices`
+/// in PEFT's terms). They are written into the table by whoever merges, before the model is
+/// written, and are not a tensor of the published model.
+const TOKEN_DELTA: &str = ".trainable_tokens_delta";
 
 /// Where PEFT puts a module's path when it saves an adapter: under the
 /// model it wraps.
 const PEFT_PREFIX: &str = "base_model.model.";
 
 /// Writes one model's parameters to `dir` as an HF-compatible fp32
-/// safetensors checkpoint. The GraphConfig model name is stripped from
+/// safetensors checkpoint (or as bf16 or f16: [`write_as`]). The GraphConfig model name is stripped from
 /// each qualified path, so a model declared with `encoder_prefix:`
 /// keeps that prefix and the file's keys match the published layout.
 ///
@@ -57,9 +61,43 @@ pub fn write<B: Backend>(
     dir: &str,
     merge: Option<f32>,
 ) -> Result<Vec<(String, String)>> {
+    write_as(b, plan, params, model, dir, merge, Dtype::Float32)
+}
+
+/// [`write`], with the weights stored as `dtype` (f32, bf16 or f16). A merge is computed in f32 and
+/// rounded once, to what the file holds: a checkpoint published in bf16 is read back as bf16, at
+/// half the size of the f32 it would otherwise be (7B parameters: 15 GB against 30).
+pub fn write_as<B: Backend>(
+    b: &B,
+    plan: &Plan,
+    params: &[B::Value],
+    model: &str,
+    dir: &str,
+    merge: Option<f32>,
+    dtype: Dtype,
+) -> Result<Vec<(String, String)>> {
+    anyhow::ensure!(
+        matches!(dtype, Dtype::Float32 | Dtype::Bfloat16 | Dtype::Float16),
+        "a model is written as f32, bf16 or f16, not {dtype:?}"
+    );
     let model = find(plan, model)?;
-    let owned = published(b, plan, params, model, merge)?;
+    let mut owned = published(b, plan, params, model, merge)?;
+    if dtype != Dtype::Float32 {
+        for (_, _, array) in owned.iter_mut() {
+            *array = b.cast(array, dtype)?;
+        }
+    }
     save(b, dir, "model.safetensors", owned)
+}
+
+/// A dtype by the name Ruby gives it.
+pub fn dtype_named(name: &str) -> Result<Dtype> {
+    Ok(match name {
+        "f32" => Dtype::Float32,
+        "bf16" => Dtype::Bfloat16,
+        "f16" => Dtype::Float16,
+        other => anyhow::bail!("a model is written as f32, bf16 or f16, not {other:?}"),
+    })
 }
 
 /// Writes one model's adapter alone, as PEFT saves one: the `lora_A` and
@@ -217,7 +255,7 @@ fn published<B: Backend>(
     let mut owned = Vec::new();
     for (i, path) in plan.paths[slice.clone()].iter().enumerate() {
         let index = slice.start + i;
-        if path.ends_with(LORA_A) || path.ends_with(LORA_B) || folded.contains(&index) {
+        if path.ends_with(LORA_A) || path.ends_with(LORA_B) || path.ends_with(TOKEN_DELTA) || folded.contains(&index) {
             continue;
         }
         let array = &params[index];
@@ -336,6 +374,25 @@ mod tests {
             .unwrap();
         assert_eq!(arrays.len(), 1);
         assert_eq!(values(&arrays["l.weight"]), vec![6.5, 11.0]);
+    }
+
+    /// The same weights stored as bf16 or f16: the dtype the file says, and the numbers rounded
+    /// once. 6.5 is exact in both; 0.1 is not, and comes back as what the type holds.
+    #[test]
+    fn a_model_is_written_as_the_dtype_asked_for() {
+        let (plan, params) = open(fixtures::adapted());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, dtype, exact) in [("bf16", Dtype::Bfloat16, true), ("f16", Dtype::Float16, true), ("f32", Dtype::Float32, true)] {
+            let out = dir.path().join(name);
+            let b = backend();
+            write_as(&b, &plan, &params, "m", out.to_str().unwrap(), Some(2.0), dtype_named(name).unwrap()).unwrap();
+            let arrays = b.load_safetensors(&out.join("model.safetensors")).unwrap();
+            assert_eq!(arrays["l.weight"].dtype(), dtype, "{name}");
+            let back = b.cast(&arrays["l.weight"], Dtype::Float32).unwrap();
+            assert_eq!(values(&back), vec![6.5, 11.0], "{name}: 6.5 and 11 are exact in it ({exact})");
+        }
+        assert!(dtype_named("f64").is_err());
+        assert!(dtype_named("int8").is_err());
     }
 
     /// The adapter alone, as PEFT saves one: both matrices of every

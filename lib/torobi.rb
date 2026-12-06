@@ -2,6 +2,7 @@
 
 require_relative "torobi/version"
 require_relative "torobi/errors"
+require_relative "torobi/model_files"
 require_relative "torobi/freeze"
 require_relative "torobi/ir"
 require_relative "torobi/graph_config"
@@ -54,6 +55,7 @@ else
   require_relative "torobi/replay"
   require_relative "torobi/runner"
   require_relative "torobi/export"
+  require_relative "torobi/adapter_file"
   require_relative "torobi/grad_cache"
   require_relative "torobi/freshness"
   Torobi::Freshness.warn!
