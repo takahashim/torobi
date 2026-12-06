@@ -114,7 +114,6 @@ jobs:
           path: "*.gem"
           if-no-files-found: error
 
-  # --- attach every gem to a GitHub Release (on a version tag) ----------------
   compile-linux:
     name: Compile x86_64-linux (Ruby ${{ matrix.ruby }})
     # The Linux gem is the wgpu backend (docs/wgpu.md Phase 6): Vulkan at
@@ -185,6 +184,7 @@ jobs:
           path: "*.gem"
           if-no-files-found: error
 
+  # --- attach every gem to a GitHub Release (on a version tag) ----------------
   release:
     name: GitHub Release
     needs: [source-gem, native-gem, native-gem-linux]

@@ -110,17 +110,20 @@ impl Pool {
                 buffer
             }
             None => {
-                if inner.limit > 0 && inner.active + bytes as usize > inner.limit {
+                if inner.limit > 0 && inner.active + inner.cache + bytes as usize > inner.limit {
                     // Give the cached buffers back to the driver first: the
                     // limit is about what this process holds, and they count.
                     inner.free.clear();
                     inner.cache = inner.pending.iter().map(|(c, _)| *c as usize).sum();
-                    if inner.active + bytes as usize > inner.limit {
+                    // What is pending is still the driver's until the next
+                    // submit, so it counts here as well as in `cache`.
+                    if inner.active + inner.cache + bytes as usize > inner.limit {
                         bail!(
                             "allocating {bytes} bytes would take the device past its limit of {} bytes \
-                             ({} bytes active)",
+                             ({} bytes active, {} bytes freed but not yet reusable)",
                             inner.limit,
-                            inner.active
+                            inner.active,
+                            inner.cache
                         );
                     }
                 }

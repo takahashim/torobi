@@ -53,27 +53,14 @@ fn bind_mlx_c(prefix: Option<&Path>) {
     });
     let include = prefix.join("include");
     let umbrella = include.join("mlx/c/mlx.h");
-    assert!(
-        umbrella.is_file(),
-        "{} holds no mlx-c headers",
-        include.display()
-    );
+    assert!(umbrella.is_file(), "{} holds no mlx-c headers", include.display());
 
-    println!(
-        "cargo:rustc-link-search=native={}",
-        prefix.join("lib").display()
-    );
+    println!("cargo:rustc-link-search=native={}", prefix.join("lib").display());
     for archive in ["mlx", "mlxc", "gguflib"] {
         println!("cargo:rustc-link-lib=static={archive}");
     }
     if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
-        for library in [
-            "c++",
-            "dylib=objc",
-            "framework=Foundation",
-            "framework=Metal",
-            "framework=Accelerate",
-        ] {
+        for library in ["c++", "dylib=objc", "framework=Foundation", "framework=Metal", "framework=Accelerate"] {
             println!("cargo:rustc-link-lib={library}");
         }
     } else {
@@ -190,12 +177,9 @@ fn link_cuda() {
 /// may carry none, and then the build says so rather than guessing.
 fn record_mlx_version(prefix: Option<&Path>) {
     let manifest = prefix.and_then(|prefix| {
-        [
-            prefix.join("MANIFEST.txt"),
-            prefix.parent()?.join("MANIFEST.txt"),
-        ]
-        .into_iter()
-        .find(|path| path.is_file())
+        [prefix.join("MANIFEST.txt"), prefix.parent()?.join("MANIFEST.txt")]
+            .into_iter()
+            .find(|path| path.is_file())
     });
     let said = manifest.as_deref().and_then(|path| {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -209,10 +193,7 @@ fn record_mlx_version(prefix: Option<&Path>) {
     } else {
         println!("cargo:rustc-env=TOROBI_MLX_PLATFORM=unstated");
     }
-    for (key, var) in [
-        ("mlx", "TOROBI_MLX_VERSION"),
-        ("mlx-c", "TOROBI_MLX_C_REVISION"),
-    ] {
+    for (key, var) in [("mlx", "TOROBI_MLX_VERSION"), ("mlx-c", "TOROBI_MLX_C_REVISION")] {
         let value = said
             .as_deref()
             .and_then(|text| {
@@ -342,8 +323,5 @@ fn profile_dir() -> Option<PathBuf> {
     // .../target/<profile>/build/<pkg>-<hash>/out, and since cargo 1.100
     // .../target/<profile>/build/<pkg>/<hash>/out: the profile directory is
     // what the `build` directory is in, however deep OUT_DIR is under it.
-    out.ancestors()
-        .find(|dir| dir.file_name().is_some_and(|name| name == "build"))?
-        .parent()
-        .map(Path::to_path_buf)
+    out.ancestors().find(|dir| dir.file_name().is_some_and(|name| name == "build"))?.parent().map(Path::to_path_buf)
 }
