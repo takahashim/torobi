@@ -1,11 +1,12 @@
 # Torobi(とろ火)
 
-A Ruby training framework for Apple Silicon, built on MLX.
+A Ruby training framework for the GPU on your desk: Apple Silicon through MLX, and Linux through Vulkan.
 
-Torobi is for slow cooking: fine-tuning and distilling known model architectures on a local Mac, declaratively and safely.
+Torobi is for slow cooking: fine-tuning and distilling known model architectures on a local machine, declaratively and safely.
 
 Models and objectives are described once in a Graph DSL and become an immutable, serializable `GraphConfig`.
-A Rust engine (via MLX) owns the execution, and the boundary between them is about a dozen calls wide.
+A Rust engine owns the execution, and the boundary between them is about a dozen calls wide.
+The engine differentiates the graph itself and computes on one of two backends: MLX on Metal, or its own wgpu backend, WGSL kernels on Vulkan.
 
 ## Requirements
 
@@ -35,6 +36,32 @@ needs Rust:
 ```ruby
 gem "torobi", github: "takahashim/torobi"
 ```
+
+## Backends
+
+| | Apple Silicon (macOS) | Linux x86_64 |
+| --- | --- | --- |
+| backend | MLX on Metal | wgpu on Vulkan |
+| GPUs | the Mac's own | AMD and Intel through Mesa (measured on AMD's RADV); NVIDIA's Vulkan is not yet measured |
+| bf16 | yes | yes; on cooperative-matrix hardware the GEMM runs on it |
+| 4-bit base (QLoRA) | yes | yes |
+
+The precompiled gem carries the backend for its platform, and a source
+build picks it the same way: MLX on a Mac, wgpu on Linux.
+`TOROBI_BACKEND=mlx|wgpu` overrides that when building, and a Linux MLX
+build needs `TOROBI_MLX_PREFIX` pointed at an MLX you built yourself
+(`docs/vendoring.md`). `Torobi::Native.build_info` says which one a
+process is running and on which device.
+
+The two backends share everything above the arithmetic: the graph, the
+gradients, the optimizers, the checkpoint format. The wgpu backend is held to MLX, to f64 references and to
+PyTorch on whole published models; `docs/wgpu.md` is that record, with
+what it measured on a Radeon 780M.
+
+On Linux, the engine uses a hardware GPU only. `TOROBI_SOFTWARE_GPU=1`
+also admits a software one (Mesa's lavapipe, which is what CI runs on),
+and `TOROBI_SOFTWARE_GPU=only` prefers it. lavapipe binds at most 128 MiB
+in one buffer, which a published model's embedding table can exceed.
 
 ## A first run
 
@@ -163,6 +190,16 @@ Inside an adapter nothing else is trainable, so the base is the same
 bytes at the end as at the start. On Qwen2.5-0.5B with rank 8 that
 leaves 0.109% of the parameters being trained.
 
+The base can also be held in 4 bits (QLoRA), which is what makes a model
+several times larger than memory would otherwise allow fit at all. A
+published `*-4bit` checkpoint imports as it is, and a bf16 one is
+quantized as it is read (`docs/qlora.md`):
+
+```ruby
+quant = Torobi::Quantization.new(bits: 4, group_size: 64)
+model = Torobi::Models::Llama.causal_lm(config, seq: 512, adapter:, quantization: quant)
+```
+
 ## Keeping the step bounded
 
 A step can be capped by the L2 norm of its gradients. The cap is set on
@@ -187,8 +224,9 @@ it is computed when asked rather than carried with the step.
 ## Running a long one
 
 A training run belongs in a process of its own with a cap on what it may
-hold, because MLX draws from the same memory as the rest of the machine
-and a run that asks for more than there is takes the machine with it:
+hold. On a Mac, and on a Linux machine whose GPU is integrated, the GPU
+draws from the same memory as the rest of the machine, and a run that
+asks for more than there is takes the machine with it:
 
 ```ruby
 runner = Torobi::Runner.new(["ruby", "train.rb"], dir: "runs/001",
@@ -220,10 +258,16 @@ bundle exec rake     # rubocop, the Ruby tests, the engine's Rust tests, engine:
 bundle exec rake smoke   # build the gem, install it somewhere clean, take a step there
 ```
 
-The Ruby tests build the extension, which links a prebuilt MLX fetched
-once and checked against the digest in `lib/torobi/mlx_prebuilt.json`
-(`rake mlx:pin` moves it). CI runs the same `rake` on a `macos-15`
-runner, on the oldest Ruby the gemspec claims and on the newest.
+The Ruby tests build the extension. On a Mac it links a prebuilt MLX
+fetched once and checked against the digest in
+`lib/torobi/mlx_prebuilt.json` (`rake mlx:pin` moves it); on Linux it is
+the wgpu backend and fetches nothing. CI runs the same `rake` on a
+`macos-15` runner, on Ruby 3.3, 3.4 and 4.0, and on `ubuntu-22.04` with
+lavapipe, a GPU-less runner's software Vulkan.
+
+`TOROBI_WGPU_TRACE=1` prints every dispatch the wgpu backend records,
+`sync` waits for each one, and `gpu` times each on the device's own clock.
+`docs/wgpu.md` says what the numbers have meant so far.
 
 `.rubocop.yml` says which rules are on and why the rest are not. What is
 off is the part that would argue about design; what is on is the part a
@@ -246,6 +290,10 @@ only a window of the recent past. It declares exactly what gemma-3-270m
 holds, and its numbers agree with transformers as closely as the family
 above does.
 
+Both backends train all of the above. On a Radeon 780M, a Qwen2.5-0.5B
+LoRA step (8 rows of 128 tokens) takes about 2.4 s in f32 and 1.5 s in
+bf16; `docs/wgpu.md` has where that time goes.
+
 The version is 0.1.2 and the API still moves.
 
 ## License
@@ -262,5 +310,8 @@ gguflib and mlx-rs travel in [`licenses/`](./licenses). A source install
 on a Mac fetches the pre-built MLX, mlx-c included, from
 `takahashim/mlx-prebuilt` and links it on your machine, so the package you
 download carries no MLX bytes. The `x86_64-linux` platform gem is the
-wgpu backend and carries no MLX at all. `docs/vendoring.md` names all of
+wgpu backend and carries no MLX at all. Both gems also compile in the
+Rust crates the engine and the extension depend on (wgpu and naga in the
+Linux gem; MIT, Apache-2.0 and a few permissive others), and their
+notices are in `licenses/` too, one file per gem. `docs/vendoring.md` names all of
 them, with their licences and with what a redistributor owes.
