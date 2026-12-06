@@ -150,6 +150,21 @@ fn f32_to_bf16(x: f32) -> u32 {
     let lsb = (u >> 16u) & 1u;
     return ((u + 0x7fffu + lsb) >> 16u) & 0xffffu;
 }
+// exp to about 1 ulp. The driver's is exp2(x * log2 e), and the rounding
+// of that product grows with |x|: 3 ulp at x = -15 and 60 near 80, which
+// a softmax and a sigmoid carry into every gradient. Here n = round(x /
+// ln 2) comes out exactly, with ln 2 in two parts (Cody and Waite), and
+// e^r on |r| <= ln 2 / 2 is Cephes's expf polynomial.
+fn exp_f32(x: f32) -> f32 {
+    if (x != x) { return x; }
+    if (x > 88.72283) { return bitcast<f32>(0x7f800000u); }
+    if (x < -103.97208) { return 0.0; }
+    let n = round(x * 1.4426950408889634);
+    let r = (x - n * 0.693359375) + n * 2.12194440e-4;
+    let p = (((((1.9875691500e-4 * r + 1.3981999507e-3) * r + 8.3334519073e-3) * r
+        + 4.1665795894e-2) * r + 1.6666665459e-1) * r + 5.0000001201e-1) * r * r + r + 1.0;
+    return ldexp(p, i32(n));
+}
 // Abramowitz and Stegun 7.1.26: |error| < 1.5e-7 over the line.
 // erfc to a relative 1.2e-7 everywhere (Numerical Recipes' erfcc, a
 // Chebyshev fit): what gelu's negative side reads, where 1 + erf would
@@ -157,7 +172,7 @@ fn f32_to_bf16(x: f32) -> u32 {
 fn erfc_f32(x: f32) -> f32 {
     let z = abs(x);
     let t = 1.0 / (1.0 + 0.5 * z);
-    let ans = t * exp(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418
+    let ans = t * exp_f32(-z * z - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418
         + t * (-0.18628806 + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587
         + t * (-0.82215223 + t * 0.17087277)))))))));
     return select(ans, 2.0 - ans, x < 0.0);
@@ -199,7 +214,7 @@ fn tanh_f32(x: f32) -> f32 {
         }
         return e / (e + 2.0);
     }
-    let y = 1.0 - 2.0 / (exp(2.0 * a) + 1.0);
+    let y = 1.0 - 2.0 / (exp_f32(2.0 * a) + 1.0);
     return select(y, -y, x < 0.0);
 }
 // sin and cos from their series on [-pi/4, pi/4] after a quadrant
@@ -671,9 +686,9 @@ pub fn softmax(dtype: Dtype) -> Result<String> {
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
     var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp(load_a(base + j) - m); }}
+    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
     s = block_sum(s, li);
-    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp(load_a(base + j) - m) / s); }}
+    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp_f32(load_a(base + j) - m) / s); }}
 }}
 ",
         block_ops(Ct::F32)
@@ -693,7 +708,7 @@ pub fn logsumexp(dtype: Dtype) -> Result<String> {
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
     var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp(load_a(base + j) - m); }}
+    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
     s = block_sum(s, li);
     if (li == 0u) {{ out[row] = bitcast<u32>(log(s) + m); }}
 }}
@@ -716,7 +731,7 @@ pub fn cross_entropy(dtype: Dtype) -> Result<String> {
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
     var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp(load_a(base + j) - m); }}
+    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
     s = block_sum(s, li);
     if (li == 0u) {{
         var t = load_b(row);
@@ -751,13 +766,13 @@ pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
     var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp(load_a(base + j) - m); }}
+    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
     s = block_sum(s, li);
     var t = load_b(row);
     if (t < 0) {{ t = t + i32(r); }}
     let gr = load_c(row);
     for (var j = li; j < r; j = j + 256u) {{
-        var p = exp(load_a(base + j) - m) / s;
+        var p = exp_f32(load_a(base + j) - m) / s;
         if (j == u32(t)) {{ p = p - 1.0; }}
         out[base + j] = encode(gr * p);
     }}
