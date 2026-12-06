@@ -1,28 +1,25 @@
-//! The interpreter: one pass over a resolved program's nodes, dispatching
-//! to MLX through the engine's own binding (`crate::mlxc`).
+//! The interpreter: one pass over a resolved program's nodes, lowering
+//! each `Op` to the prims that mean it and running them on the backend.
 //!
 //! Everything that could be decided without data was decided when the plan
 //! opened (`crate::op`): the op is a variant, its attributes are fields,
 //! and its inputs are indices that are known to be in range. What is left
-//! here is arithmetic.
+//! here is arithmetic, and what the arithmetic is written in is
+//! `crate::backend::Prim`; how each prim is computed is the backend's.
 
 use std::collections::BTreeMap;
 
-use crate::mlxc::error::Exception;
-use crate::mlxc::fast::ScaledDotProductAttentionMask as Mask;
-use crate::mlxc::ops::indexing::take_along_axis;
-use crate::mlxc::{Array, Dtype};
+use anyhow::Result;
 
+use crate::backend::{Backend, Dtype, Ops, Prim, Value};
 use crate::graph::Ref;
 use crate::op::{qualified, Node, Op, Program};
-
-type Result<T> = std::result::Result<T, Exception>;
 
 /// What a tap asked for, by node name.
 pub type Taps = BTreeMap<String, Stat>;
 
 /// What the taps saw, by node name.
-pub type Tapped = BTreeMap<String, Array>;
+pub type Tapped<V> = BTreeMap<String, V>;
 
 /// What is being watched, and where what it saw goes.
 ///
@@ -31,13 +28,13 @@ pub type Tapped = BTreeMap<String, Array>;
 /// mismatched pair, and the deciding (is anything watching? is this node
 /// one of them? reduce it how?) sat inline in the interpreter's innermost
 /// loop, which is not what that loop is about.
-pub struct Watch<'a> {
+pub struct Watch<'a, V> {
     taps: &'a Taps,
-    collected: &'a mut Tapped,
+    collected: &'a mut Tapped<V>,
 }
 
-impl<'a> Watch<'a> {
-    pub fn new(taps: &'a Taps, collected: &'a mut Tapped) -> Self {
+impl<'a, V> Watch<'a, V> {
+    pub fn new(taps: &'a Taps, collected: &'a mut Tapped<V>) -> Self {
         Self { taps, collected }
     }
 
@@ -46,7 +43,7 @@ impl<'a> Watch<'a> {
     /// What a traced pass wants: the values a `value_and_grad` produces
     /// belong to the trace, and reading them out is not what a tap means
     /// (`crate::executor::differentiate`).
-    pub fn none(collected: &'a mut Tapped) -> Self {
+    pub fn none(collected: &'a mut Tapped<V>) -> Self {
         static NOTHING: std::sync::OnceLock<Taps> = std::sync::OnceLock::new();
         Self {
             taps: NOTHING.get_or_init(Taps::new),
@@ -58,7 +55,13 @@ impl<'a> Watch<'a> {
     ///
     /// Nothing is watched most of the time, and this is called once per
     /// node per pass, so the usual answer is the first line.
-    fn saw(&mut self, qualifier: &str, name: &str, value: &Array) -> Result<()> {
+    fn saw<B: Backend<Value = V>>(
+        &mut self,
+        b: &B,
+        qualifier: &str,
+        name: &str,
+        value: &V,
+    ) -> Result<()> {
         if self.taps.is_empty() {
             return Ok(());
         }
@@ -66,7 +69,7 @@ impl<'a> Watch<'a> {
         let Some(stat) = self.taps.get(&watched) else {
             return Ok(());
         };
-        self.collected.insert(watched, stat.apply(value)?);
+        self.collected.insert(watched, stat.apply(b, value)?);
         Ok(())
     }
 }
@@ -97,15 +100,17 @@ impl Stat {
 
     /// Reduces on the device, so a tap that is left on costs a scalar per
     /// step rather than a tensor (docs/plan.md section 8.3).
-    fn apply(self, value: &Array) -> Result<Array> {
+    fn apply<B: Backend>(self, b: &B, value: &B::Value) -> Result<B::Value> {
+        let all =
+            |b_: &B, prim: fn(Option<Vec<i32>>, bool) -> Prim| b_.unary(prim(None, false), value);
         match self {
             Stat::Full => Ok(value.clone()),
-            Stat::Mean => value.mean(false),
-            Stat::Norm => value.square()?.sum(false)?.sqrt(),
+            Stat::Mean => all(b, |axes, keepdims| Prim::Mean { axes, keepdims }),
+            Stat::Norm => b.sqrt(&b.sum_all(&b.square(value)?)?),
             Stat::Extent => {
-                let min = value.min(false)?;
-                let max = value.max(false)?;
-                crate::mlxc::ops::stack(&[min, max], 0)
+                let min = all(b, |axes, keepdims| Prim::Min { axes, keepdims })?;
+                let max = all(b, |axes, keepdims| Prim::Max { axes, keepdims })?;
+                b.run(&Prim::Stack { axis: 0 }, &[&min, &max])
             }
         }
     }
@@ -128,118 +133,204 @@ impl Stat {
 /// "hidden". Two models of the same architecture have the same node names,
 /// which is the ordinary shape of a distillation, so an unqualified tap
 /// would report one of them and drop the other without saying so.
-pub fn evaluate_tapped(
+pub fn evaluate_tapped<B: Backend>(
+    b: &B,
     program: &Program,
-    params: &[Array],
-    inputs: &BTreeMap<String, Array>,
-    rng: Option<&Array>,
+    params: &[B::Value],
+    inputs: &BTreeMap<String, B::Value>,
+    rng: Option<&B::Value>,
     qualifier: &str,
-    watch: &mut Watch<'_>,
-) -> Result<BTreeMap<String, Array>> {
+    watch: &mut Watch<'_, B::Value>,
+) -> Result<BTreeMap<String, B::Value>> {
+    let keep = vec![false; program.nodes.len()];
+    let traced = trace(b, program, params, inputs, rng, qualifier, watch, &keep)?;
+    traced.outputs(program, inputs)
+}
+
+/// What one program's forward pass leaves behind: the value of every node
+/// that was asked for (`None` where it was released at its last forward
+/// use), each node's shape and dtype whether or not its value stayed, and
+/// beside each node what its backward pass needs that is not a value of
+/// the graph (a dropout's mask). The engine's autodiff reads these
+/// (`crate::autodiff`); an evaluation reads only the outputs.
+pub struct Traced<V> {
+    pub values: Vec<Option<V>>,
+    pub meta: Vec<(Vec<i32>, Dtype)>,
+    pub masks: Vec<Option<V>>,
+}
+
+impl<V: Clone> Traced<V> {
+    /// The program's outputs by name, as declared.
+    pub fn outputs(
+        &self,
+        program: &Program,
+        inputs: &BTreeMap<String, V>,
+    ) -> Result<BTreeMap<String, V>> {
+        program
+            .outputs
+            .iter()
+            .map(|(name, r)| Ok((name.clone(), read(r, program, inputs, &self.values)?)))
+            .collect()
+    }
+}
+
+/// Runs every node of one program, in order, and keeps what it computed.
+/// `evaluate_tapped` is this plus reading the outputs; see it for what
+/// `rng`, `qualifier` and `watch` mean.
+///
+/// `keep` says, per node, whether its value is wanted after the forward
+/// pass has read it for the last time (a backward rule reads it). A value
+/// nobody asked to keep is released at that last read, so a forward pass
+/// holds what is still to be read and not everything it has made: a 0.5B
+/// LoRA pass over 512 tokens held 3.4 GiB of values, most of them
+/// consumed and done with (docs/wgpu.md Phase 5). Outputs are kept.
+#[allow(clippy::too_many_arguments)]
+pub fn trace<B: Backend>(
+    b: &B,
+    program: &Program,
+    params: &[B::Value],
+    inputs: &BTreeMap<String, B::Value>,
+    rng: Option<&B::Value>,
+    qualifier: &str,
+    watch: &mut Watch<'_, B::Value>,
+    keep: &[bool],
+) -> Result<Traced<B::Value>> {
+    debug_assert_eq!(keep.len(), program.nodes.len());
+    // Where each node is read for the last time, by the node that reads it.
+    let mut last_read: Vec<Option<usize>> = vec![None; program.nodes.len()];
+    for (k, node) in program.nodes.iter().enumerate() {
+        for r in &node.inputs {
+            if let Ref::Node(j) = r {
+                last_read[*j] = Some(k);
+            }
+        }
+    }
+    for (_, r) in &program.outputs {
+        if let Ref::Node(j) = r {
+            last_read[*j] = None;
+        }
+    }
+
     // One key per random op, split from the graph's, so two dropouts in one
     // step draw different masks and the same step always draws the same
     // ones.
     let mut key = rng.cloned();
-    let mut values: Vec<Array> = Vec::with_capacity(program.nodes.len());
+    let mut values: Vec<Option<B::Value>> = Vec::with_capacity(program.nodes.len());
+    let mut meta: Vec<(Vec<i32>, Dtype)> = Vec::with_capacity(program.nodes.len());
+    let mut masks: Vec<Option<B::Value>> = Vec::with_capacity(program.nodes.len());
 
-    for node in &program.nodes {
-        let ins: Vec<Array> = node
+    for (k, node) in program.nodes.iter().enumerate() {
+        let ins: Vec<B::Value> = node
             .inputs
             .iter()
             .map(|r| read(r, program, inputs, &values))
             .collect::<Result<_>>()?;
-        let out = apply(node, &ins, params, &mut key)?;
+        for r in &node.inputs {
+            if let Ref::Node(j) = r {
+                if last_read[*j] == Some(k) && !keep[*j] {
+                    values[*j] = None;
+                }
+            }
+        }
+        let (out, mask) = apply(b, node, &ins, params, &mut key)?;
         // What was computed has the dtype the graph says, or the graph and
         // the engine are describing two different runs. MLX promotes a
         // bf16 array combined with an f32 one to f32 without a word, and
         // that is how a bf16 model came to compute in f32 from its first
         // norm on, while the graph went on saying bf16 (2026-11-09).
         if let Some(declared) = node.dtype {
-            if out.dtype() != declared {
-                return Err(Exception::custom(format!(
-                    "{qualifier}: node {} ({:?}) computed {:?} where the graph declares {:?}. \
-                     This is the engine's mistake, not the graph's: an op mixed a dtype into its \
-                     arithmetic that the graph did not ask for.",
-                    values.len(),
-                    node.op,
-                    out.dtype(),
-                    declared
-                )));
-            }
+            anyhow::ensure!(
+                out.dtype() == declared,
+                "{qualifier}: node {} ({:?}) computed {:?} where the graph declares {:?}. \
+                 This is the engine's mistake, not the graph's: an op mixed a dtype into its \
+                 arithmetic that the graph did not ask for.",
+                values.len(),
+                node.op,
+                out.dtype(),
+                declared
+            );
         }
         if let Some(name) = &node.name {
-            watch.saw(qualifier, name, &out)?;
+            watch.saw(b, qualifier, name, &out)?;
         }
-        values.push(out);
+        meta.push((out.shape().to_vec(), out.dtype()));
+        values.push(Some(out));
+        masks.push(mask);
     }
 
-    program
-        .outputs
-        .iter()
-        .map(|(name, r)| Ok((name.clone(), read(r, program, inputs, &values)?)))
-        .collect()
+    Ok(Traced { values, meta, masks })
 }
 
 /// One resolved reference. Both arms were bounds-checked when the program
 /// was resolved, so this cannot be out of range.
-fn read(
+pub fn read<V: Clone>(
     reference: &Ref,
     program: &Program,
-    inputs: &BTreeMap<String, Array>,
-    values: &[Array],
-) -> Result<Array> {
+    inputs: &BTreeMap<String, V>,
+    values: &[Option<V>],
+) -> Result<V> {
     match *reference {
         Ref::Input(id) => {
             let name = &program.inputs[id].name;
             inputs
                 .get(name)
                 .cloned()
-                .ok_or_else(|| Exception::custom(format!("no binding for input {name:?}")))
+                .ok_or_else(|| anyhow::anyhow!("no binding for input {name:?}"))
         }
-        Ref::Node(id) => Ok(values[id].clone()),
+        Ref::Node(id) => values[id].clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "node {id} was released at its last forward read and is read again. \
+                 This is the engine's mistake: `trace` was told nothing would read it"
+            )
+        }),
     }
 }
 
-/// One node's arithmetic. `key` is the graph's remaining randomness, split
-/// by each op that draws.
-fn apply(node: &Node, ins: &[Array], params: &[Array], key: &mut Option<Array>) -> Result<Array> {
-    // A number from the graph, in the dtype of what it is combined with.
-    let scalar = |value: f32| constant(value, &ins[0]);
-    Ok(match &node.op {
+/// One node's arithmetic: the op lowered to its prims, each run as it is
+/// named. `key` is the graph's remaining randomness, split by each op that
+/// draws.
+///
+/// Most ops are one prim of the same name; the lowering is a table, and
+/// the table is the point (docs/wgpu.md 3.1): a backend implements prims,
+/// and never sees an `Op`.
+///
+/// Beside the value comes what the backward pass will need of this node
+/// that is not a value of the graph: a dropout's mask (in x's dtype, as
+/// it was multiplied in), and nothing for any other op.
+fn apply<B: Backend>(
+    b: &B,
+    node: &Node,
+    ins: &[B::Value],
+    params: &[B::Value],
+    key: &mut Option<B::Value>,
+) -> Result<(B::Value, Option<B::Value>)> {
+    let refs: Vec<&B::Value> = ins.iter().collect();
+    let all = |prim: Prim| b.run(&prim, &refs);
+    let mut aside = None;
+    let value = match &node.op {
         Op::Parameter(index) => params[*index].clone(),
 
-        Op::Add => ins[0].add(&ins[1])?,
-        Op::Sub => ins[0].subtract(&ins[1])?,
-        Op::Mul => ins[0].multiply(&ins[1])?,
-        Op::Div => ins[0].divide(&ins[1])?,
-        Op::AddScalar(v) => ins[0].add(scalar(*v)?)?,
-        Op::SubScalar(v) => ins[0].subtract(scalar(*v)?)?,
-        Op::MulScalar(v) => ins[0].multiply(scalar(*v)?)?,
-        Op::DivScalar(v) => ins[0].divide(scalar(*v)?)?,
-        Op::RdivScalar(v) => scalar(*v)?.divide(&ins[0])?,
+        Op::Add => all(Prim::Add)?,
+        Op::Sub => all(Prim::Sub)?,
+        Op::Mul => all(Prim::Mul)?,
+        Op::Div => all(Prim::Div)?,
+        Op::AddScalar(v) => all(Prim::AddScalar(*v))?,
+        Op::SubScalar(v) => all(Prim::SubScalar(*v))?,
+        Op::MulScalar(v) => all(Prim::MulScalar(*v))?,
+        Op::DivScalar(v) => all(Prim::DivScalar(*v))?,
+        Op::RdivScalar(v) => all(Prim::RdivScalar(*v))?,
 
-        Op::Neg => ins[0].negative()?,
-        Op::Abs => ins[0].abs()?,
-        Op::Sqrt => ins[0].sqrt()?,
-        Op::Square => ins[0].square()?,
-        Op::Exp => ins[0].exp()?,
-        Op::Log => ins[0].log()?,
-        Op::Relu => crate::mlxc::ops::maximum(&ins[0], scalar(0.0)?)?,
-        Op::Sigmoid => crate::mlxc::ops::sigmoid(&ins[0])?,
-        Op::Tanh => crate::mlxc::ops::tanh(&ins[0])?,
-        // The exact form, not the tanh approximation: erf is what the
-        // reference implementations of these models use, and a parity
-        // check against them is the point (docs/plan.md 9.2).
-        Op::Gelu => {
-            let half = ins[0].multiply(scalar(0.5)?)?;
-            let inner = ins[0].divide(scalar(std::f32::consts::SQRT_2)?)?;
-            half.multiply(crate::mlxc::ops::erf(&inner)?.add(scalar(1.0)?)?)?
-        }
-        // And the tanh approximation, which is a different function:
-        // 0.5x(1 + tanh(sqrt(2/pi)(x + 0.044715x^3))). Gemma is trained
-        // with it, so a graph that reached for the exact one above would
-        // be a model that runs and is not the published one.
-        Op::GeluTanh => crate::mlxc::nn::gelu_approximate(&ins[0])?,
+        Op::Neg => all(Prim::Neg)?,
+        Op::Abs => all(Prim::Abs)?,
+        Op::Sqrt => all(Prim::Sqrt)?,
+        Op::Square => all(Prim::Square)?,
+        Op::Exp => all(Prim::Exp)?,
+        Op::Log => all(Prim::Log)?,
+        Op::Relu => all(Prim::Relu)?,
+        Op::Sigmoid => all(Prim::Sigmoid)?,
+        Op::Tanh => all(Prim::Tanh)?,
+        Op::Gelu => all(Prim::Gelu)?,
+        Op::GeluTanh => all(Prim::GeluTanh)?,
 
         Op::Dropout(p) => {
             // No key means this is not a training pass. Inverted dropout
@@ -248,280 +339,81 @@ fn apply(node: &Node, ins: &[Array], params: &[Array], key: &mut Option<Array>) 
             match key.as_ref() {
                 None => ins[0].clone(),
                 Some(current) => {
-                    let (next, draw) = crate::mlxc::random::split(current, 2)?;
+                    let next = b.run(&Prim::SplitKey(0), &[current])?;
+                    let draw = b.run(&Prim::SplitKey(1), &[current])?;
                     *key = Some(next);
-                    let chance = Array::from_f32(1.0 - p)?;
-                    let mask = crate::mlxc::random::bernoulli(&chance, ins[0].shape(), &draw)?;
-                    ins[0]
-                        .multiply(mask.as_dtype(ins[0].dtype())?)?
-                        .divide(scalar(1.0 - p)?)?
+                    let mask = b.run(&Prim::Bernoulli { p: 1.0 - p }, &[&draw, &ins[0]])?;
+                    let mask = b.cast(&mask, ins[0].dtype())?;
+                    let kept = b.mul(&ins[0], &mask)?;
+                    aside = Some(mask);
+                    b.unary(Prim::DivScalar(1.0 - p), &kept)?
                 }
             }
         }
-        Op::StopGradient => crate::mlxc::stop_gradient(&ins[0])?,
+        Op::StopGradient => all(Prim::StopGradient)?,
 
-        Op::Softmax { axis } => crate::mlxc::ops::softmax_axis(&ins[0], *axis, None)?,
-        Op::Rope { theta, freqs } => rope(&ins[0], *theta, freqs.as_deref())?,
+        Op::Softmax { axis } => all(Prim::Softmax { axis: *axis })?,
+        Op::Rope { theta, freqs } => all(Prim::Rope {
+            theta: *theta,
+            freqs: freqs.clone(),
+            inverse: false,
+        })?,
 
-        Op::Transpose(axes) => ins[0].transpose_axes(axes)?,
-        Op::Reshape(shape) => ins[0].reshape(&kept(shape, ins[0].shape())?)?,
+        Op::Transpose(axes) => all(Prim::Transpose(axes.clone()))?,
+        Op::Reshape(shape) => all(Prim::Reshape(shape.clone()))?,
         Op::Slice {
             axis,
             start,
             length,
-        } => slice(&ins[0], *axis, *start, *length)?,
-        Op::Mean { axes, keepdims } => match axes {
-            None => ins[0].mean(*keepdims)?,
-            Some(axes) => ins[0].mean_axes(axes, *keepdims)?,
-        },
-        Op::Sum { axes, keepdims } => match axes {
-            None => ins[0].sum(*keepdims)?,
-            Some(axes) => ins[0].sum_axes(axes, *keepdims)?,
-        },
-        Op::Max { axes, keepdims } => match axes {
-            None => ins[0].max(*keepdims)?,
-            Some(axes) => ins[0].max_axes(axes, *keepdims)?,
-        },
+        } => all(Prim::Slice {
+            axis: *axis,
+            start: *start,
+            length: *length,
+        })?,
+        Op::Mean { axes, keepdims } => all(Prim::Mean {
+            axes: axes.clone(),
+            keepdims: *keepdims,
+        })?,
+        Op::Sum { axes, keepdims } => all(Prim::Sum {
+            axes: axes.clone(),
+            keepdims: *keepdims,
+        })?,
+        Op::Max { axes, keepdims } => all(Prim::Max {
+            axes: axes.clone(),
+            keepdims: *keepdims,
+        })?,
 
-        // The one op that changes a dtype. Named rather than inferred:
-        // the graph says where a model's precision changes.
-        Op::Cast(to) => ins[0].as_dtype(*to)?,
-        Op::Matmul => ins[0].matmul(&ins[1])?,
+        Op::Cast(to) => all(Prim::Cast(*to))?,
+        Op::Matmul => all(Prim::Matmul {
+            ta: false,
+            tb: false,
+        })?,
         // The weight is a linear's [d_out, d_in], so it is always read
         // transposed; the IR has no attribute for it (config/ops.yml).
-        Op::QuantizedMatmul(quantization) => {
-            crate::mlxc::quantized::quantized_matmul(&ins[0], &ins[1], &ins[2], ins.get(3), true, *quantization)?
-        }
-        // An embedding: rows of the table, selected by i32 ids. The
-        // gradient reaches only the rows that were read.
-        Op::Take => ins[0].take_axis(&ins[1], 0)?,
+        Op::QuantizedMatmul(quantization) => all(Prim::QuantizedMatmul {
+            quantization: *quantization,
+            transpose: true,
+        })?,
+        // An embedding: rows of the table, selected by i32 ids.
+        Op::Take => all(Prim::Take { axis: 0 })?,
 
-        Op::LayerNorm { eps } => layer_norm(ins, *eps)?,
-        Op::RmsNorm { eps } => rms_norm(&ins[0], &ins[1], *eps)?,
-        Op::Sdpa { scale, causal } => sdpa(ins, *scale, *causal)?,
-        Op::CrossEntropy => cross_entropy(&ins[0], &ins[1])?,
-    })
-}
-
-/// `length` elements of `axis`, starting at `start`.
-///
-/// Through `take_axis` rather than a strided slice: mlx-rs kept the latter
-/// to itself when this was written, and selecting a contiguous run of
-/// indices is the same function.
-fn slice(x: &Array, axis: i32, start: i32, length: i32) -> Result<Array> {
-    let indices: Vec<i32> = (start..start + length).collect();
-    x.take_axis(&Array::from_slice(&indices, &[length])?, axis)
-}
-
-/// `value` as an array of `like`'s dtype, when that is a floating dtype
-/// narrower than f32; as f32 otherwise.
-///
-/// MLX's arrays carry their dtype strongly: a bf16 array times an f32
-/// one is f32, where a Python scalar would have stayed out of the way.
-/// So a constant made as f32 and combined with a bf16 value promotes the
-/// value, and everything downstream of it, to f32.
-fn constant(value: f32, like: &Array) -> Result<Array> {
-    let array = Array::from_f32(value)?;
-    match like.dtype() {
-        Dtype::Bfloat16 | Dtype::Float16 => array.as_dtype(like.dtype()),
-        _ => Ok(array),
-    }
-}
-
-/// `x` in f32, for arithmetic whose precision should not be `x`'s own
-/// (a norm's statistics, a rotation's angles).
-fn widened(x: &Array) -> Result<Array> {
-    if x.dtype() == Dtype::Float32 {
-        Ok(x.clone())
-    } else {
-        x.as_dtype(Dtype::Float32)
-    }
-}
-
-/// Normalize over the last axis, then scale and shift.
-///
-/// Two or three inputs: the value, the gain, and optionally the bias. Kept
-/// whole as a semantic op, so this is what it means rather than how a
-/// backend must do it.
-///
-/// In f32 whatever `x` is held in, and returned in `x`'s dtype, as MLX's
-/// own fused norms do: the mean and variance of a bf16 row are too coarse
-/// in bf16, and a result left in f32 would turn the rest of a bf16 model
-/// into an f32 one.
-fn layer_norm(ins: &[Array], eps: f32) -> Result<Array> {
-    let (x, weight) = (widened(&ins[0])?, widened(&ins[1])?);
-    let mean = x.mean_axes(&[-1], true)?;
-    let centred = x.subtract(&mean)?;
-    let variance = centred.square()?.mean_axes(&[-1], true)?;
-    let normed = centred.divide(variance.add(Array::from_f32(eps)?)?.sqrt()?)?;
-    let scaled = normed.multiply(&weight)?;
-    let shifted = match ins.get(2) {
-        Some(bias) => scaled.add(widened(bias)?)?,
-        None => scaled,
+        Op::LayerNorm { eps } => all(Prim::LayerNorm { eps: *eps })?,
+        Op::RmsNorm { eps } => all(Prim::RmsNorm { eps: *eps })?,
+        Op::Sdpa { scale, causal } => all(Prim::Sdpa {
+            scale: *scale,
+            causal: *causal,
+        })?,
+        Op::CrossEntropy => all(Prim::CrossEntropy)?,
     };
-    narrowed(shifted, ins[0].dtype())
-}
-
-/// Scale by the root mean square of the last axis, then by the gain. No
-/// centring and no bias, which is what makes it not layer_norm. In f32,
-/// returned in `x`'s dtype, for the reason `layer_norm` is.
-fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-    let wide = widened(x)?;
-    let scale = wide
-        .square()?
-        .mean_axes(&[-1], true)?
-        .add(Array::from_f32(eps)?)?
-        .rsqrt()?;
-    narrowed(wide.multiply(scale)?.multiply(widened(weight)?)?, x.dtype())
-}
-
-/// `x` back in `dtype`, after arithmetic done wider.
-fn narrowed(x: Array, dtype: Dtype) -> Result<Array> {
-    if x.dtype() == dtype {
-        Ok(x)
-    } else {
-        x.as_dtype(dtype)
-    }
-}
-
-/// A reshape target with its 0s filled in from the array in hand.
-///
-/// A 0 says "the dimension this already has", which is how a graph that
-/// does not know its batch *or* its sequence still splits the last axis
-/// into heads. The Ruby side settles this when the graph is built; the
-/// engine resolves it again here because it is handed a shape, not a
-/// promise about one.
-fn kept(target: &[i32], from: &[i32]) -> Result<Vec<i32>> {
-    target
-        .iter()
-        .enumerate()
-        .map(|(axis, &dim)| {
-            if dim != 0 {
-                return Ok(dim);
-            }
-            from.get(axis).copied().ok_or_else(|| {
-                Exception::custom(format!(
-                    "a reshape to {target:?} keeps axis {axis} of a shape with {} of them",
-                    from.len()
-                ))
-            })
-        })
-        .collect()
-}
-
-/// Rotary position embedding over the last axis, at the given base.
-///
-/// Positions are the second-to-last axis, which is the sequence, and the
-/// last axis is split in half: the first half rotates against the second.
-fn rope(x: &Array, theta: f32, freqs: Option<&[f32]>) -> Result<Array> {
-    let shape = x.shape().to_vec();
-    let rank = shape.len();
-    let (positions, width) = (shape[rank - 2], shape[rank - 1]);
-    let half = width / 2;
-
-    // angle[p, i] = p / theta^(2i/width), or p * freqs[i] where the model
-    // scaled them (Op::Rope). Built on the host: it is positions x half
-    // floats, which is nothing beside the matmuls this sits between, and
-    // it keeps the device graph to the rotation itself.
-    let angles: Vec<f32> = match freqs {
-        Some(given) => {
-            if given.len() != half as usize {
-                return Err(Exception::custom(format!(
-                    "rope: {} frequencies for {width} dimensions, which wants {half}",
-                    given.len()
-                )));
-            }
-            (0..positions)
-                .flat_map(|p| given.iter().map(move |f| p as f32 * f))
-                .collect()
-        }
-        None => (0..positions)
-            .flat_map(|p| {
-                (0..half).map(move |i| {
-                    p as f32 / theta.powf(2.0 * i as f32 / width as f32)
-                })
-            })
-            .collect(),
-    };
-    let angle = Array::from_slice(&angles, &[positions, half])?;
-    let (cos, sin) = (angle.cos()?, angle.sin()?);
-
-    // Rotated in f32 and returned in `x`'s dtype, as MLX's fused rope
-    // does: the angles are f32, and multiplying a bf16 `x` by them would
-    // otherwise leave the queries and keys in f32.
-    let wide = widened(x)?;
-    let first = slice(&wide, -1, 0, half)?;
-    let second = slice(&wide, -1, half, half)?;
-    let rotated_first = first.multiply(&cos)?.subtract(second.multiply(&sin)?)?;
-    let rotated_second = second.multiply(&cos)?.add(first.multiply(&sin)?)?;
-    narrowed(crate::mlxc::ops::concatenate(&[rotated_first, rotated_second], -1)?, x.dtype())
-}
-
-/// Scaled dot-product attention: softmax(q k^T / sqrt(d) + mask) v.
-///
-/// Three or four inputs, the fourth being an additive mask. Kept whole so
-/// a backend may run a fused kernel instead; what the IR says is the
-/// meaning, and the numbers are held to a tolerance rather than to an
-/// order of operations (docs/plan.md 9.2).
-/// Attention, through the backend's own kernel.
-///
-/// The fused one rather than the decomposition it replaced (docs/plan.md
-/// 6.1: a semantic op uses the backend's kernel when there is one). What
-/// that buys is not only speed: it takes k and v untiled, which is what
-/// makes grouped-query attention expressible at all, and it has a causal
-/// mode, so a decoder does not hand over a triangle of the same number
-/// every step. It differentiates, which is the thing to check before
-/// trusting a fused kernel in a trainer, and there is a test that it does.
-fn sdpa(ins: &[Array], scale: Option<f32>, causal: bool) -> Result<Array> {
-    let width = *ins[0].shape().last().expect("a query has a last axis");
-    let scale = scale.unwrap_or_else(|| 1.0 / (width as f32).sqrt());
-
-    // The kernel takes [batch, heads, positions, head_dim]. A graph that
-    // writes attention without a head axis means one head, and saying so
-    // is an axis of 1 rather than a different op.
-    let flat = ins[0].ndim() == 3;
-    let lift = |a: &Array| if flat { a.expand_dims_axes(&[1]) } else { Ok(a.clone()) };
-    let (q, k, v) = (lift(&ins[0])?, lift(&ins[1])?, lift(&ins[2])?);
-    let held;
-    let mask = if causal {
-        Some(Mask::Causal)
-    } else {
-        match ins.get(3) {
-            // A mask is broadcast against the scores, so one written for
-            // three axes needs the head axis these just grew. And it is in
-            // the scores' dtype, as mlx-lm casts it: an f32 mask added to
-            // bf16 scores would hand back f32 attention.
-            Some(mask) => {
-                let lifted = if flat && mask.ndim() == 3 { mask.expand_dims_axes(&[1])? } else { mask.clone() };
-                held = narrowed(lifted, q.dtype())?;
-                Some(Mask::Array(&held))
-            }
-            None => None,
-        }
-    };
-    // The last argument is attention sinks, which nothing here uses.
-    let out = crate::mlxc::fast::scaled_dot_product_attention(&q, &k, &v, scale, mask, None)?;
-    Ok(if flat { out.squeeze_axes(&[1])? } else { out })
-}
-
-/// The loss at each position: `logsumexp(logits) - logits[target]`.
-///
-/// The largest logit comes out before anything is exponentiated, which is
-/// what `logsumexp` is; a vocabulary's logits overflow f32 without it.
-/// The same two lines as mlx-rs's `CrossEntropy` with no reduction,
-/// written here because the reduction is the objective's to choose.
-fn cross_entropy(logits: &Array, targets: &Array) -> Result<Array> {
-    let wanted = take_along_axis(logits, &targets.expand_dims_axes(&[-1])?, -1)?
-        .squeeze_axes(&[-1])?;
-    Ok(crate::mlxc::ops::logsumexp_axes(logits, &[-1], None)?.subtract(wanted)?)
+    Ok((value, aside))
 }
 
 #[cfg(test)]
 mod tests {
     use crate::fixtures;
     use crate::plan::Weights;
-    use crate::session::Session;
     use crate::tensor::{Batch, Values};
+    use crate::Session;
 
     /// Runs `op` over one batch and returns what its tap saw. The tap is
     /// how a value inside the graph is read without a second graph to read
@@ -554,6 +446,50 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert!((g - w).abs() < 1e-5, "{got:?} against {want:?}");
         }
+    }
+
+    /// A value is released at its last forward read unless `keep` says
+    /// otherwise; the outputs stay whatever `keep` says, and the shape and
+    /// dtype of every node stay for the backward rules that ask only those.
+    #[test]
+    fn a_trace_releases_what_nothing_will_read_again() {
+        use crate::backend::testing::{backend, f32s};
+        use serde_json::json;
+        let b = backend();
+        // x → neg → neg → neg(output); node 1 is also read by the output.
+        let nodes = vec![
+            fixtures::node(0, "neg", json!(["input:0"]), json!([])),
+            fixtures::node(1, "neg", json!(["node:0"]), json!([])),
+            fixtures::node(2, "neg", json!(["node:1"]), json!([])),
+        ];
+        let graph: crate::graph::Graph = serde_json::from_value(json!({
+            "inputs": [fixtures::input(0, "x", json!([3]), "f32")],
+            "parameters": [], "nodes": nodes,
+            "outputs": {"y": "node:2", "mid": "node:1"},
+        }))
+        .unwrap();
+        let program = crate::op::Program::resolve(graph, 0, "m").unwrap();
+        let fed = std::collections::BTreeMap::from([("x".to_string(), f32s(&[1.0, 2.0, 3.0], &[3]))]);
+        let traced = |keep: &[bool]| {
+            let mut collected = super::Tapped::new();
+            let mut watch = super::Watch::none(&mut collected);
+            super::trace(&b, &program, &[], &fed, None, "m", &mut watch, keep).unwrap()
+        };
+
+        let released = traced(&[false, false, false]);
+        assert!(released.values[0].is_none(), "node 0 was read for the last time by node 1");
+        assert!(released.values[1].is_some(), "node 1 is an output");
+        assert!(released.values[2].is_some(), "node 2 is an output");
+        assert_eq!(released.meta[0], (vec![3], crate::backend::Dtype::Float32));
+        let outputs = released.outputs(&program, &fed).unwrap();
+        assert_eq!(outputs.len(), 2);
+        assert!(super::read(&crate::graph::Ref::Node(0), &program, &fed, &released.values)
+            .unwrap_err()
+            .to_string()
+            .contains("released"));
+
+        let kept = traced(&[true, false, false]);
+        assert!(kept.values[0].is_some(), "asked to keep");
     }
 
     /// A graph built knowing neither its batch nor its sequence still
@@ -752,38 +688,6 @@ mod tests {
         close(&got, &[5.0, 6.0]);
     }
 
-    /// Why the fused kernel is trusted in a trainer.
-    ///
-    /// A fused op is only usable here if it differentiates, and this is
-    /// the check that it does. It is also where grouped-query attention
-    /// is answered: four query heads over two key heads, with k and v
-    /// untiled, which is the arrangement every decoder since Llama 2 has.
-    #[test]
-    fn the_fused_attention_differentiates_and_groups_queries() {
-        use crate::mlxc::transforms::value_and_grad_with_argnums;
-        use crate::mlxc::Array;
-
-        let q = Array::from_slice(&[0.1f32; 24], &[1, 4, 2, 3]).unwrap();
-        let k = Array::from_slice(&[0.2f32; 12], &[1, 2, 2, 3]).unwrap();
-        let v = Array::from_slice(&[0.3f32; 12], &[1, 2, 2, 3]).unwrap();
-
-        let forward = |args: &[Array]| -> Vec<Array> {
-            let out = crate::mlxc::fast::scaled_dot_product_attention(
-                &args[0], &args[1], &args[2], 0.5, None, None,
-            )
-            .expect("fused attention");
-            vec![out.sum(false).expect("sum")]
-        };
-        let mut vg = value_and_grad_with_argnums(forward, &[0, 1, 2][..]);
-        let (value, grads) = vg(&[q, k, v][..]).expect("a gradient");
-
-        // Every value is 0.3, so any weighted average of them is 0.3, and
-        // there are 4 heads * 2 positions * 3 wide of them.
-        assert!((value[0].item::<f32>().unwrap() - 0.3 * 24.0).abs() < 1e-5);
-        assert_eq!(grads[0].shape(), &[1, 4, 2, 3]);
-        assert_eq!(grads[1].shape(), &[1, 2, 2, 3], "k stays untiled");
-    }
-
     #[test]
     fn rope_leaves_the_first_position_alone_and_rotates_the_next() {
         // At position 0 every angle is 0, so the identity. At position 1
@@ -845,11 +749,13 @@ mod tests {
         op: &str,
         attributes: serde_json::Value,
         inputs: &[(&str, Vec<i32>)],
-        params: Vec<crate::mlxc::Array>,
+        params: Vec<crate::backend::testing::V>,
         declared: &str,
-    ) -> Result<crate::mlxc::Array, String> {
-        use crate::mlxc::{Array, Dtype};
+    ) -> Result<crate::backend::testing::V, String> {
+        use crate::backend::testing::{backend, f32s};
+        use crate::backend::{Dtype, Ops};
         use serde_json::json;
+        let b = backend();
         crate::runtime::runtime()
             .execute(|| {
                 let specs: Vec<_> = inputs
@@ -883,26 +789,37 @@ mod tests {
                 }))
                 .unwrap();
                 let program = crate::op::Program::resolve(graph, params.len(), "m").unwrap();
-                let fed: std::collections::BTreeMap<String, Array> = inputs
+                let fed: std::collections::BTreeMap<String, crate::backend::testing::V> = inputs
                     .iter()
                     .map(|(name, shape)| {
                         let count: i32 = shape.iter().product();
-                        let values: Vec<f32> = (0..count).map(|i| (i as f32 * 0.37).sin()).collect();
-                        let array = Array::from_slice(&values, shape)?.as_dtype(Dtype::Bfloat16)?;
+                        let values: Vec<f32> =
+                            (0..count).map(|i| (i as f32 * 0.37).sin()).collect();
+                        let array = b.cast(&f32s(&values, shape), Dtype::Bfloat16)?;
                         Ok((name.to_string(), array))
                     })
-                    .collect::<super::Result<_>>()?;
+                    .collect::<anyhow::Result<_>>()?;
                 let mut collected = super::Tapped::new();
                 let mut watch = super::Watch::none(&mut collected);
-                Ok(super::evaluate_tapped(&program, &params, &fed, None, "m", &mut watch)
-                    .map(|mut out| out.remove("y").unwrap())
-                    .map_err(|e| e.what().to_string()))
+                Ok(
+                    super::evaluate_tapped(&b, &program, &params, &fed, None, "m", &mut watch)
+                        .map(|mut out| out.remove("y").unwrap())
+                        .map_err(|e| format!("{e:#}")),
+                )
             })
             .expect("the runtime should let this through")
     }
 
-    fn bf16(shape: &[i32]) -> crate::mlxc::Array {
-        crate::mlxc::Array::ones::<f32>(shape).unwrap().as_dtype(crate::mlxc::Dtype::Bfloat16).unwrap()
+    fn bf16(shape: &[i32]) -> crate::backend::testing::V {
+        use crate::backend::testing::{backend, f32s};
+        use crate::backend::Ops;
+        let count: usize = shape.iter().map(|&d| d as usize).product();
+        backend()
+            .cast(
+                &f32s(&vec![1.0; count], shape),
+                crate::backend::Dtype::Bfloat16,
+            )
+            .unwrap()
     }
 
     /// A bf16 value through any op stays bf16. Every one of these used to
@@ -912,10 +829,15 @@ mod tests {
     /// (2026-11-09).
     #[test]
     fn a_bf16_value_stays_bf16_through_every_op_that_adds_a_number_of_its_own() {
-        use crate::mlxc::Dtype;
+        use crate::backend::Dtype;
         use serde_json::json;
         let row = |name: &'static str| (name, vec![2, 4]);
-        let cases: Vec<(&str, serde_json::Value, Vec<(&str, Vec<i32>)>, Vec<crate::mlxc::Array>)> = vec![
+        let cases: Vec<(
+            &str,
+            serde_json::Value,
+            Vec<(&str, Vec<i32>)>,
+            Vec<crate::backend::testing::V>,
+        )> = vec![
             ("add_scalar", json!({"value": 1.0}), vec![row("x")], vec![]),
             ("sub_scalar", json!({"value": 1.0}), vec![row("x")], vec![]),
             ("mul_scalar", json!({"value": 2.0}), vec![row("x")], vec![]),
@@ -945,12 +867,18 @@ mod tests {
     /// which a mean of squares summed in bf16 would not be.
     #[test]
     fn a_norm_of_a_bf16_row_is_computed_wide_and_returned_narrow() {
-        use crate::mlxc::Dtype;
-        let out = through("rms_norm", serde_json::json!({"eps": 0.0}), &[("x", vec![1, 4096])], vec![bf16(&[4096])], "bf16")
-            .unwrap();
+        use crate::backend::Dtype;
+        let out = through(
+            "rms_norm",
+            serde_json::json!({"eps": 0.0}),
+            &[("x", vec![1, 4096])],
+            vec![bf16(&[4096])],
+            "bf16",
+        )
+        .unwrap();
         assert_eq!(out.dtype(), Dtype::Bfloat16);
         let values = crate::runtime::runtime()
-            .execute(|| Ok(out.as_dtype(Dtype::Float32)?.as_slice::<f32>()?.to_vec()))
+            .execute(|| Ok(crate::backend::testing::read(&out)))
             .unwrap();
         // The input is sin(0.37 i) held in bf16; the answer is computed
         // here in f32 from the same bf16 values.

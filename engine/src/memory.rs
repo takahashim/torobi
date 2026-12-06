@@ -1,7 +1,7 @@
 //! What the device is holding.
 //!
 //! Ruby's GC does not see device memory, so a long run needs numbers it can
-//! watch and a limit it can set (docs/plan.md section 11.3). MLX's
+//! watch and a limit it can set (docs/plan.md section 11.3). A backend's
 //! allocator is process-wide, which is why these are free functions rather
 //! than methods on a session: two sessions share one pool, and that is a
 //! fact to report, not to hide.
@@ -12,70 +12,54 @@
 //! are crate-private, or a caller could reach the allocator around the
 //! gate.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use crate::mlxc;
-
+use crate::backend::{Backend, Selected};
 use crate::runtime::{runtime, RuntimeError};
 
-/// The process's device memory, through the one runtime.
 pub struct Memory;
 
 impl Memory {
-    /// A reading, in bytes: active, cache, peak and the limit in force.
     pub fn report() -> Result<serde_json::Value, RuntimeError> {
         runtime().execute(report)
     }
 
-    /// Frees what the allocator holds but is not using. Returns
-    /// [before, after].
     pub fn clear_cache() -> Result<(usize, usize), RuntimeError> {
         runtime().execute(clear_cache)
     }
 
-    /// Caps what this process may allocate on the device, in bytes; 0
-    /// lifts the cap. Returns the cap now in force.
     pub fn set_limit(bytes: usize) -> Result<usize, RuntimeError> {
         runtime().execute(|| set_limit(bytes))
     }
 
-    /// Forgets the high-water mark, so the next span is measured on its
-    /// own.
     pub fn reset_peak() -> Result<(), RuntimeError> {
         runtime().execute(reset_peak)
     }
 }
 
-/// A reading of the process's device memory, in bytes.
 fn report() -> Result<serde_json::Value> {
+    let held = Selected::open()?.memory()?;
     Ok(serde_json::json!({
-        "active": mlxc::memory::active()?,
-        "cache": mlxc::memory::cache()?,
-        "peak": mlxc::memory::peak()?,
-        "limit": mlxc::memory::limit()?,
+        "active": held.active,
+        "cache": held.cache,
+        "peak": held.peak,
+        "limit": held.limit,
     }))
 }
 
-/// Frees what the allocator is holding but not using. Returns the cache
-/// size before and after, so a caller can see whether it helped.
 fn clear_cache() -> Result<(usize, usize)> {
-    let before = mlxc::memory::cache()?;
-    mlxc::memory::clear_cache().context("clearing the cache failed")?;
-    Ok((before, mlxc::memory::cache()?))
+    let b = Selected::open()?;
+    let before = b.memory()?.cache;
+    b.clear_cache()?;
+    Ok((before, b.memory()?.cache))
 }
 
-/// Caps what the process may allocate on the device, and returns the cap
-/// now in force. Zero means no cap.
-///
-/// (mlx-c writes the new limit into its out-parameter, not the old one, so
-/// a caller that wants to restore a limit reads it first.)
 fn set_limit(bytes: usize) -> Result<usize> {
-    Ok(mlxc::memory::set_limit(bytes).context("setting the memory limit failed")?)
+    Selected::open()?.set_memory_limit(bytes)
 }
 
-/// Forgets the high-water mark, so a later reading is about what follows.
 fn reset_peak() -> Result<()> {
-    Ok(mlxc::memory::reset_peak().context("resetting the peak failed")?)
+    Selected::open()?.reset_peak()
 }
 
 #[cfg(test)]
@@ -83,16 +67,8 @@ mod tests {
     use super::*;
     use crate::fixtures;
     use crate::plan::Weights;
-    use crate::session::Session;
+    use crate::Session;
 
-    /// Clearing gives back everything the allocator was holding.
-    ///
-    /// The claim belongs here rather than above, because the reading that
-    /// shows the cache empty has to be taken inside the same gated call as
-    /// the clear. Anything dropped puts its buffers back into the cache,
-    /// and in Ruby it is the GC that decides when a session that was never
-    /// closed is dropped: a reading taken from there is about when a
-    /// collection happened to run (test/lifecycle_test.rb).
     #[test]
     fn clearing_empties_the_cache() {
         let (config, weights) = fixtures::scaled_mean();

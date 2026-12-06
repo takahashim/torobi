@@ -1,25 +1,25 @@
 //! Running a plan: forward, and forward-with-gradients.
 //!
-//! Nothing here is stateful. Every function takes the plan, the current
-//! parameters and the step's bound inputs, and returns values; what to do
-//! with them is [`crate::state::TrainState`]'s business. Keeping the two
-//! apart is what makes the transaction in `advance` reviewable: this file
-//! decides what the numbers are, that one decides when they become real.
+//! Nothing here is stateful. Every function takes the backend, the plan,
+//! the current parameters and the step's bound inputs, and returns values;
+//! what to do with them is [`crate::state::TrainState`]'s business. Keeping
+//! the two apart is what makes the transaction in `advance` reviewable:
+//! this file decides what the numbers are, that one decides when they
+//! become real.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use crate::mlxc::error::Exception;
-use crate::mlxc::transforms::{eval, value_and_grad_with_argnums};
-use crate::mlxc::Array;
 
-use crate::interp::{self, Taps, Tapped, Watch};
+use crate::autodiff::{self, Wanted};
+use crate::backend::{Backend, Prim};
+use crate::interp::{self, Tapped, Taps, Watch};
 use crate::op::{Program, OBJECTIVE};
 use crate::plan::{Model, Plan};
 use crate::state::Pass;
 
 /// What the models produced, by model and output name.
-pub type Produced = BTreeMap<(String, String), Array>;
+pub type Produced<V> = BTreeMap<(String, String), V>;
 
 /// Runs the models and hands back what they produced.
 ///
@@ -30,13 +30,14 @@ pub type Produced = BTreeMap<(String, String), Array>;
 ///
 /// The taps report it, as they report any pass, except the objective's:
 /// what did not run has nothing to say.
-pub fn produce(
+pub fn produce<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
-    fields: &BTreeMap<String, Array>,
-    watch: &mut Watch<'_>,
-) -> Result<Produced> {
-    Ok(models(plan, params, fields, None, watch)?.0)
+    params: &[B::Value],
+    fields: &BTreeMap<String, B::Value>,
+    watch: &mut Watch<'_, B::Value>,
+) -> Result<Produced<B::Value>> {
+    Ok(models(b, plan, params, fields, None, watch)?.0)
 }
 
 /// Every model, in order, each reading what the ones before it produced.
@@ -45,13 +46,15 @@ pub fn produce(
 /// and the mode with it: a key means a training pass, and the key that
 /// comes back is what is left for the objective. No key means an
 /// evaluation, where the random ops stand aside.
-fn models(
+#[allow(clippy::type_complexity)]
+fn models<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
-    fields: &BTreeMap<String, Array>,
-    rng: Option<&Array>,
-    watch: &mut Watch<'_>,
-) -> std::result::Result<(Produced, Option<Array>), Exception> {
+    params: &[B::Value],
+    fields: &BTreeMap<String, B::Value>,
+    rng: Option<&B::Value>,
+    watch: &mut Watch<'_, B::Value>,
+) -> Result<(Produced<B::Value>, Option<B::Value>)> {
     let mut produced = Produced::new();
     // One key per graph, split from the step's, so a model and the
     // objective never draw the same numbers.
@@ -63,15 +66,9 @@ fn models(
     } in &plan.models
     {
         let inputs = resolve(program, fields, &produced, name)?;
-        let mine = match &key {
-            Some(current) => {
-                let (next, mine) = crate::mlxc::random::split(current, 2)?;
-                key = Some(next);
-                Some(mine)
-            }
-            None => None,
-        };
+        let mine = model_key(b, &mut key)?;
         let values = interp::evaluate_tapped(
+            b,
             program,
             &params[slice.clone()],
             &inputs,
@@ -91,40 +88,55 @@ fn models(
 /// `rng` is both the randomness and the mode: a key means a training pass,
 /// and no key means an evaluation, where the random ops stand aside (see
 /// [`crate::interp::evaluate_tapped`]).
-pub fn forward(
+pub fn forward<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
-    fields: &BTreeMap<String, Array>,
-    rng: Option<&Array>,
-    watch: &mut Watch<'_>,
-) -> std::result::Result<Array, Exception> {
-    let fail = |what: String| Exception::custom(what);
-    let (outputs, key) = models(plan, params, fields, rng, watch)?;
+    params: &[B::Value],
+    fields: &BTreeMap<String, B::Value>,
+    rng: Option<&B::Value>,
+    watch: &mut Watch<'_, B::Value>,
+) -> Result<B::Value> {
+    let (outputs, key) = models(b, plan, params, fields, rng, watch)?;
 
     let Some(objective) = plan.objective.as_ref() else {
         // No objective: a single model's only output is the loss.
         let mut values = outputs.into_values();
         return values
             .next()
-            .ok_or_else(|| fail("the model produced no output".into()));
+            .ok_or_else(|| anyhow::anyhow!("the model produced no output"));
     };
 
     let inputs = resolve(objective, fields, &outputs, OBJECTIVE)?;
     let produced =
-        interp::evaluate_tapped(objective, &[], &inputs, key.as_ref(), OBJECTIVE, watch)?;
+        interp::evaluate_tapped(b, objective, &[], &inputs, key.as_ref(), OBJECTIVE, watch)?;
     produced
         .into_values()
         .next()
-        .ok_or_else(|| fail("the objective produced no output".into()))
+        .ok_or_else(|| anyhow::anyhow!("the objective produced no output"))
+}
+
+/// One model's key, split from the step's, which moves on. No key is no
+/// key: an evaluation pass. The one place this split is written, so the
+/// engine's autodiff draws what the plain forward draws.
+pub(crate) fn model_key<B: Backend>(b: &B, key: &mut Option<B::Value>) -> Result<Option<B::Value>> {
+    match key {
+        Some(current) => {
+            let next = b.run(&Prim::SplitKey(0), &[current])?;
+            let mine = b.run(&Prim::SplitKey(1), &[current])?;
+            *key = Some(next);
+            Ok(Some(mine))
+        }
+        None => Ok(None),
+    }
 }
 
 /// One graph's inputs, each read from its declared source.
-fn resolve(
+pub(crate) fn resolve<V: Clone>(
     program: &Program,
-    fields: &BTreeMap<String, Array>,
-    outputs: &BTreeMap<(String, String), Array>,
+    fields: &BTreeMap<String, V>,
+    outputs: &BTreeMap<(String, String), V>,
     where_: &str,
-) -> std::result::Result<BTreeMap<String, Array>, Exception> {
+) -> Result<BTreeMap<String, V>> {
     program
         .inputs
         .iter()
@@ -133,19 +145,19 @@ fn resolve(
                 fields
                     .get(field)
                     .cloned()
-                    .ok_or_else(|| Exception::custom(format!("{where_}: no batch field {field:?}")))?
+                    .ok_or_else(|| anyhow::anyhow!("{where_}: no batch field {field:?}"))?
             } else {
                 let (model, output) = spec.model_output().ok_or_else(|| {
-                    Exception::custom(format!("{where_}: input {:?} has no source", spec.name))
+                    anyhow::anyhow!("{where_}: input {:?} has no source", spec.name)
                 })?;
                 outputs
                     .get(&(model.to_string(), output.to_string()))
                     .cloned()
                     .ok_or_else(|| {
-                        Exception::custom(format!(
+                        anyhow::anyhow!(
                             "{where_}: {model}.{output} has not been produced; \
                              a model must be declared before what reads it"
-                        ))
+                        )
                     })?
             };
             Ok((spec.name.clone(), value))
@@ -156,36 +168,38 @@ fn resolve(
 /// The loss and its gradients, and what the taps saw on the way.
 ///
 /// The taps are collected from a forward pass of their own rather than
-/// from inside `value_and_grad`: a traced pass produces values that
-/// belong to the trace, and reading them out is not what a tap means.
-/// The cost is one forward per step while a tap is on, which is why
-/// taps are opt-in.
-pub fn differentiate(
+/// from inside the differentiated one: a traced pass produces values that
+/// belong to the trace, and reading them out is not what a tap means. The
+/// cost is one forward per step while a tap is on, which is why taps are
+/// opt-in.
+#[allow(clippy::type_complexity)]
+pub fn differentiate<B: Backend>(
+    b: &B,
     plan: &Plan,
-    pass: Pass<'_>,
-    fields: &BTreeMap<String, Array>,
+    pass: Pass<'_, B::Value>,
+    fields: &BTreeMap<String, B::Value>,
     taps: &Taps,
-) -> Result<(Array, Vec<Array>, Tapped)> {
+) -> Result<(B::Value, Vec<B::Value>, Tapped<B::Value>)> {
     let rng = pass.rng;
-    let fun = |ps: &[Array]| -> std::result::Result<Vec<Array>, Exception> {
-        let mut inner = Tapped::new();
-        forward(plan, ps, fields, Some(rng), &mut Watch::none(&mut inner)).map(|loss| vec![loss])
+    let wanted = Wanted {
+        params: pass.argnums,
+        fields: &[],
     };
-    let mut vg = value_and_grad_with_argnums(fun, pass.argnums);
-    let (mut values, grads) = vg(pass.params)?;
-    let loss = values.remove(0);
-    eval(std::iter::once(&loss).chain(grads.iter()))?;
+    let grads = autodiff::differentiate(b, plan, pass.params, fields, Some(rng), &wanted)?;
+    let (loss, grads) = (grads.loss, grads.params);
+    b.sync(std::iter::once(&loss).chain(grads.iter()))?;
 
     let mut collected = Tapped::new();
     if !taps.is_empty() {
         forward(
+            b,
             plan,
             pass.params,
             fields,
             Some(rng),
             &mut Watch::new(taps, &mut collected),
         )?;
-        eval(collected.values())?;
+        b.sync(collected.values())?;
     }
     Ok((loss, grads, collected))
 }
@@ -201,12 +215,13 @@ pub fn differentiate(
 /// No randomness, for the same reason [`evaluate`] draws none: this is
 /// read as a value, and a draw would make it a sample of one. Taps are not
 /// collected either; a caller that wants to watch this pass evaluates it.
-pub fn differentiate_fields(
+pub fn differentiate_fields<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
-    fields: &BTreeMap<String, Array>,
+    params: &[B::Value],
+    fields: &BTreeMap<String, B::Value>,
     of: &[String],
-) -> Result<(Array, Vec<Array>)> {
+) -> Result<(B::Value, Vec<B::Value>)> {
     let mut missing = of.iter().filter(|name| !fields.contains_key(*name));
     if let Some(name) = missing.next() {
         anyhow::bail!(
@@ -216,20 +231,13 @@ pub fn differentiate_fields(
         );
     }
 
-    let given: Vec<Array> = of.iter().map(|name| fields[name].clone()).collect();
-    let fun = |xs: &[Array]| -> std::result::Result<Vec<Array>, Exception> {
-        let mut all = fields.clone();
-        for (name, x) in of.iter().zip(xs) {
-            all.insert(name.clone(), x.clone());
-        }
-        let mut inner = Tapped::new();
-        forward(plan, params, &all, None, &mut Watch::none(&mut inner)).map(|loss| vec![loss])
+    let wanted = Wanted {
+        params: &[],
+        fields: of,
     };
-    let argnums: Vec<i32> = (0..of.len() as i32).collect();
-    let mut vg = value_and_grad_with_argnums(fun, &argnums);
-    let (mut values, grads) = vg(&given)?;
-    let loss = values.remove(0);
-    eval(std::iter::once(&loss).chain(grads.iter()))?;
+    let grads = autodiff::differentiate(b, plan, params, fields, None, &wanted)?;
+    let (loss, grads) = (grads.loss, grads.fields);
+    b.sync(std::iter::once(&loss).chain(grads.iter()))?;
     Ok((loss, grads))
 }
 
@@ -238,20 +246,22 @@ pub fn differentiate_fields(
 /// What a validation set is read with. Running `differentiate` and throwing
 /// the gradients away would pay for a backward pass nobody asked for, and
 /// would sample dropout, which would make the number noise.
-pub fn evaluate(
+pub fn evaluate<B: Backend>(
+    b: &B,
     plan: &Plan,
-    params: &[Array],
-    fields: &BTreeMap<String, Array>,
+    params: &[B::Value],
+    fields: &BTreeMap<String, B::Value>,
     taps: &Taps,
-) -> Result<(Array, Tapped)> {
+) -> Result<(B::Value, Tapped<B::Value>)> {
     let mut collected = Tapped::new();
     let loss = forward(
+        b,
         plan,
         params,
         fields,
         None,
         &mut Watch::new(taps, &mut collected),
     )?;
-    eval(std::iter::once(&loss).chain(collected.values()))?;
+    b.sync(std::iter::once(&loss).chain(collected.values()))?;
     Ok((loss, collected))
 }

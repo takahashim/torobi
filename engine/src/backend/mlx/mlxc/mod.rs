@@ -49,7 +49,11 @@ pub mod nn;
 pub mod ops;
 pub mod quantized;
 pub mod random;
-pub mod transforms;
 
 pub use array::{Array, ArrayElement, Dtype};
-pub use ops::stop_gradient;
+
+/// Evaluates every array given, together: one graph, one submission.
+pub fn eval<'a>(outputs: impl IntoIterator<Item = &'a Array>) -> error::Result<()> {
+    let vector = handle::Vector::of(outputs)?;
+    error::check(unsafe { sys::mlx_eval(vector.as_raw()) }, "mlx_eval")
+}

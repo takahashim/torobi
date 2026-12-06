@@ -206,8 +206,12 @@ class ContrastiveTest < Minitest::Test
     # the pieces being tested. What is claimed is the fall.
     assert_operator losses.last, :<, losses.first / 2,
                     "five steps of a contrastive loss should separate the pairs"
-    assert(losses.all? { |loss| loss.finite? && loss >= 0.0 },
-           "a cross-entropy over the batch is finite and not negative")
+    # Not negative, to rounding: the loss is log(sum(exp(all))) - matched,
+    # and once the positives dominate it is log(exp(x)) - x for x near 20,
+    # which a GPU's exp and log (a few ulp each, docs/wgpu.md Phase 3) put
+    # a millionth either side of zero.
+    assert(losses.all? { |loss| loss.finite? && loss >= -1e-5 },
+           "a cross-entropy over the batch is finite and not negative: #{losses}")
   end
   # --- and with negatives that were mined rather than met by accident ---
 

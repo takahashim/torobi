@@ -4,16 +4,36 @@ require "mkmf"
 require "rb_sys/mkmf"
 require_relative "../../lib/torobi/mlx_prebuilt"
 
-# Before cargo runs: fetch the pre-built MLX and check it, so the engine's
-# build.rs has a prefix to bind and link (lib/torobi/mlx_prebuilt.rb).
+# Which backend this extension computes with (docs/wgpu.md 3.3 and 3.8):
+# `TOROBI_BACKEND=mlx|wgpu`. Without it, MLX where MLX is at hand (macOS,
+# or a Linux build pointed at a prefix by TOROBI_MLX_PREFIX), wgpu on any
+# other Linux.
+backend = ENV.fetch("TOROBI_BACKEND") do
+  RUBY_PLATFORM.include?("darwin") || ENV.key?("TOROBI_MLX_PREFIX") ? "mlx" : "wgpu"
+end
+unless %w[mlx wgpu].include?(backend)
+  abort "torobi: TOROBI_BACKEND must be mlx or wgpu, not #{backend.inspect}"
+end
+
+# Before cargo runs, for MLX: fetch the pre-built MLX and check it, so the
+# engine's build.rs has a prefix to bind and link (lib/torobi/mlx_prebuilt.rb).
 prefix =
-  begin
-    MlxPrebuilt.ensure!
-  rescue MlxPrebuilt::Refused => e
-    abort "torobi: #{e.message}"
+  if backend == "mlx"
+    begin
+      MlxPrebuilt.ensure!
+    rescue MlxPrebuilt::Refused => e
+      abort "torobi: #{e.message}"
+    end
   end
 
-create_rust_makefile("torobi/torobi")
+create_rust_makefile("torobi/torobi") do |r|
+  r.features = [backend]
+  r.extra_cargo_args = ["--no-default-features"]
+end
+
+# wgpu needs nothing staged beside the bundle: its kernels are compiled
+# from WGSL at run time, and the GPU API comes with the platform.
+exit if backend == "wgpu"
 
 # MLX finds its Metal kernels through dladdr: mlx.metallib must sit beside
 # the library that holds the MLX symbols, which is this extension. It is

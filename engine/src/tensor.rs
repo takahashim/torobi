@@ -2,16 +2,14 @@
 //!
 //! One shape of value travels between Ruby and the engine, in either
 //! direction, and always as a copy: a dtype, a shape, and the numbers.
-//! Nothing that lives on the device escapes this crate.
+//! Nothing that lives on the device escapes this crate; a backend's
+//! `upload` and `download` are the two ways across.
 
 use std::collections::BTreeMap;
 
+/// The dtypes a [`Tensor`] is labelled with: the backend boundary's.
+pub use crate::backend::Dtype;
 use anyhow::{Context, Result};
-use crate::mlxc::transforms::eval;
-use crate::mlxc::Array;
-/// MLX's dtypes, which a [`Tensor`] is labelled with. Re-exported because
-/// the binding that defines it is the engine's own and not public.
-pub use crate::mlxc::Dtype;
 
 /// A tensor as it crosses the boundary: a dtype, a shape, and the values.
 /// Always a copy, never a handle.
@@ -73,13 +71,6 @@ impl Tensor {
         }
     }
 
-    pub fn to_array(&self) -> Result<Array> {
-        Ok(match &self.values {
-            Values::F32(data) => Array::from_slice(data, &self.shape)?,
-            Values::I32(data) => Array::from_slice(data, &self.shape)?,
-        })
-    }
-
     /// From the bytes the boundary carries: native-endian, four to a value.
     ///
     /// Measurement chose this over JSON (docs/plan.md section 5A.2.1):
@@ -132,8 +123,7 @@ impl Tensor {
 /// One step's inputs, by graph input name.
 pub type Batch = BTreeMap<String, Tensor>;
 
-
-/// The dtypes the IR speaks, and what MLX calls them.
+/// The dtypes the IR speaks, and what the engine calls them.
 ///
 /// Deliberately few: what the target models need, not what MLX offers.
 /// The list is the Ruby side's (lib/torobi/ir/dtype.rb), and the two must
@@ -144,7 +134,7 @@ pub type Batch = BTreeMap<String, Tensor>;
 /// nothing else: a graph never computes in it, and the boundary never
 /// carries it (`to_tensor` refuses it; `TrainState::fetch` reads the
 /// numbers it stands for instead).
-const VOCABULARY: [(&str, Dtype); 5] = [
+pub(crate) const VOCABULARY: [(&str, Dtype); 5] = [
     ("f32", Dtype::Float32),
     ("bf16", Dtype::Bfloat16),
     ("i32", Dtype::Int32),
@@ -170,31 +160,6 @@ pub fn dtype_spelling(dtype: Dtype) -> Option<&'static str> {
         .iter()
         .find(|(_, known)| *known == dtype)
         .map(|(spelled, _)| *spelled)
-}
-
-/// A device array as a copy on the host. Contiguous first: a gradient can
-/// come back strided (through a transpose, say), and reading it out needs
-/// contiguous memory.
-pub fn to_tensor(array: &Array) -> Result<Tensor> {
-    let array = array.contiguous()?;
-    eval(std::iter::once(&array))?;
-    // The boundary carries two payloads, and the label says which one
-    // this is rather than what the array was. A bf16 parameter read from
-    // here is f32 numbers: they are the numbers it holds, Ruby has no
-    // bf16 to put them in, and a label that disagreed with the bytes
-    // would be a trap for whoever unpacked them.
-    // A u32 array is read as f32 too: the RNG key is one, and its two
-    // words fit. A packed quantized weight is also u32, and its words as
-    // f32 are not what anyone wants; `TrainState::fetch` reads those as
-    // the numbers they stand for before they get here.
-    let values = match array.dtype() {
-        Dtype::Int32 => Values::I32(array.as_slice::<i32>()?.to_vec()),
-        _ => Values::F32(array.as_dtype(Dtype::Float32)?.as_slice::<f32>()?.to_vec()),
-    };
-    Ok(Tensor {
-        shape: array.shape().to_vec(),
-        values,
-    })
 }
 
 /// Reads a slice of 4-byte values as the bytes they are.
@@ -260,61 +225,6 @@ mod tests {
         ] {
             let t = Tensor::from_bytes(dtype, vec![3], &bytes, "x").unwrap();
             assert_eq!(t.as_bytes().unwrap(), (dtype, bytes.as_slice()));
-        }
-    }
-
-    #[test]
-    fn a_strided_array_comes_back_in_reading_order() {
-        // A gradient can arrive through a transpose. Reading it out needs
-        // contiguous memory, so to_tensor must not hand back the strides.
-        let a = Array::from_slice(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3]).unwrap();
-        let t = to_tensor(&a.transpose_axes(&[1, 0]).unwrap()).unwrap();
-        assert_eq!(t.shape, vec![3, 2]);
-        match t.values {
-            Values::F32(v) => assert_eq!(v, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]),
-            _ => panic!("f32 came back as something else"),
-        }
-    }
-
-    /// The boundary carries two payloads, and says which one it is
-    /// carrying rather than what the array was: a label that disagreed
-    /// with the bytes would be a trap for whoever unpacked them.
-    #[test]
-    fn the_boundary_carries_i32_or_f32_and_says_which() {
-        let ids = to_tensor(&Array::from_slice(&[3i32, 4], &[2]).unwrap()).unwrap();
-        assert_eq!(ids.dtype(), Dtype::Int32);
-        assert!(matches!(ids.values, Values::I32(_)));
-
-        for other in [
-            Array::from_slice(&[true, false], &[2]).unwrap(),
-            Array::from_slice(&[1.0f32, 0.0], &[2]).unwrap()
-                .as_dtype(Dtype::Bfloat16)
-                .unwrap(),
-        ] {
-            let crossed = to_tensor(&other).unwrap();
-            assert_eq!(crossed.dtype(), Dtype::Float32);
-            match crossed.values {
-                Values::F32(v) => assert_eq!(v, vec![1.0, 0.0]),
-                _ => panic!("it should convert, not be reinterpreted"),
-            }
-        }
-    }
-
-    #[test]
-    fn to_array_round_trips_both_payloads() {
-        for t in [
-            Tensor {
-                shape: vec![2, 1],
-                values: Values::F32(vec![1.0, 2.0]),
-            },
-            Tensor {
-                shape: vec![2, 1],
-                values: Values::I32(vec![1, 2]),
-            },
-        ] {
-            let back = to_tensor(&t.to_array().unwrap()).unwrap();
-            assert_eq!(back.dtype(), t.dtype());
-            assert_eq!(back.shape, t.shape);
         }
     }
 

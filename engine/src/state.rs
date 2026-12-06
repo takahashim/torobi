@@ -9,14 +9,12 @@
 //! exactly as it was (docs/plan.md section 5A.4).
 
 use anyhow::{Context, Result};
-use crate::mlxc::quantized::dequantize;
-use crate::mlxc::transforms::eval;
-use crate::mlxc::{Array, Dtype};
 
+use crate::backend::{Backend, Dtype, Ops, Prim, Value};
 use crate::checkpoint;
 use crate::optimizer::{global_norm, scaled, Config as OptimizerConfig, Optimizer};
 use crate::plan::{Pattern, Plan};
-use crate::tensor::{to_tensor, Tensor};
+use crate::tensor::Tensor;
 
 /// One pass's view of the state: what the executor reads, and nothing
 /// more.
@@ -25,26 +23,28 @@ use crate::tensor::{to_tensor, Tensor};
 /// them itself and could put them out of step with each other. The
 /// invariant they are under (the optimizer's slots are parallel to
 /// `argnums`, and `params` is indexed by it) is this module's to keep.
-pub struct Pass<'a> {
-    pub params: &'a [Array],
+pub struct Pass<'a, V> {
+    pub params: &'a [V],
     pub argnums: &'a [i32],
-    pub rng: &'a Array,
+    pub rng: &'a V,
 }
 
-pub struct TrainState {
+pub struct TrainState<B: Backend> {
+    /// What computes for this run.
+    backend: B,
     /// Every parameter of every model, model by model in name order. This
     /// order is `Plan::paths`, and the contract the Ruby side follows.
-    params: Vec<Array>,
+    params: Vec<B::Value>,
     /// Positions in `params` that autodiff differentiates now. A subset of
     /// `Plan::candidates`; moves when the window freezes or unfreezes.
     argnums: Vec<i32>,
     /// The update rule and its slots. Half of what a checkpoint restores.
-    optimizer: Optimizer,
+    optimizer: Optimizer<B>,
     /// The RNG, held as state rather than left to a global. Every step
     /// splits it, so the sequence of draws is a function of the seed and
     /// the step count, and a resumed run draws what a continuous one would
     /// (docs/plan.md section 11.1).
-    rng: Array,
+    rng: B::Value,
     seed: u64,
     step: usize,
     last_loss: f32,
@@ -57,7 +57,7 @@ pub struct TrainState {
     /// module's invariant to keep: a caller holding them could freeze a
     /// parameter between two of them and hand back a vector that no longer
     /// lines up.
-    accumulated: Accumulator,
+    accumulated: Accumulator<B::Value>,
 }
 
 /// Gradients summed across the parts of a batch, and the losses they came
@@ -66,16 +66,24 @@ pub struct TrainState {
 /// A batch that does not fit is trained as several that do, summing their
 /// gradients and updating once. The gradients of a sum are the sum of the
 /// gradients, so that reaches where one step over the whole batch would.
-#[derive(Default)]
-struct Accumulator {
+struct Accumulator<V> {
     /// One per differentiated parameter, in `argnums` order; empty when
     /// nothing is waiting.
-    grads: Vec<Array>,
+    grads: Vec<V>,
     /// The losses that produced them, so a step can report their mean.
     losses: Vec<f32>,
 }
 
-impl Accumulator {
+impl<V> Default for Accumulator<V> {
+    fn default() -> Self {
+        Self {
+            grads: Vec::new(),
+            losses: Vec::new(),
+        }
+    }
+}
+
+impl<V: Value> Accumulator<V> {
     fn parts(&self) -> usize {
         self.losses.len()
     }
@@ -84,17 +92,17 @@ impl Accumulator {
     /// replace the old ones, so a part that fails leaves what was already
     /// held as it was. Evaluated rather than left lazy: ten parts should be
     /// ten sums, not a graph ten deep.
-    fn add(&mut self, loss: f32, grads: &[Array]) -> Result<()> {
-        let sums: Vec<Array> = if self.grads.is_empty() {
+    fn add<B: Backend<Value = V>>(&mut self, b: &B, loss: f32, grads: &[V]) -> Result<()> {
+        let sums: Vec<V> = if self.grads.is_empty() {
             grads.to_vec()
         } else {
             self.grads
                 .iter()
                 .zip(grads)
-                .map(|(held, new)| held.add(new))
-                .collect::<std::result::Result<_, _>>()?
+                .map(|(held, new)| b.add(held, new))
+                .collect::<Result<_>>()?
         };
-        eval(sums.iter())?;
+        b.sync(sums.iter())?;
         self.grads = sums;
         self.losses.push(loss);
         Ok(())
@@ -103,7 +111,7 @@ impl Accumulator {
     /// The summed gradients and the mean loss, or `None` when nothing is
     /// waiting. Left in place: they go only once the step they are for has
     /// been taken.
-    fn waiting(&self) -> Option<(Vec<Array>, f32)> {
+    fn waiting(&self) -> Option<(Vec<V>, f32)> {
         if self.losses.is_empty() {
             return None;
         }
@@ -115,18 +123,18 @@ impl Accumulator {
 /// What a step came to, before any of it is the state's: the RNG and the
 /// numbers always, and the new parameters and optimizer when the step is
 /// taken.
-struct StepOutcome {
-    rng: Array,
+struct StepOutcome<B: Backend> {
+    rng: B::Value,
     loss: f32,
     grad_norm: f32,
-    update: Option<(Vec<Array>, Optimizer)>,
+    update: Option<(Vec<B::Value>, Optimizer<B>)>,
 }
 
-impl StepOutcome {
+impl<B: Backend> StepOutcome<B> {
     /// A step not taken: the counters and the RNG still move, the
     /// parameters and the optimizer do not.
-    fn skipped(rng: Array, loss: f32, grad_norm: f32) -> Result<Self> {
-        eval(std::iter::once(&rng))?;
+    fn skipped(b: &B, rng: B::Value, loss: f32, grad_norm: f32) -> Result<Self> {
+        b.sync(std::iter::once(&rng))?;
         Ok(Self {
             rng,
             loss,
@@ -136,22 +144,24 @@ impl StepOutcome {
     }
 }
 
-impl TrainState {
+impl<B: Backend> TrainState<B> {
     /// The state a plan starts in: the given parameters, everything the
     /// plan declared trainable differentiated, and fresh optimizer slots.
     pub fn new(
+        b: &B,
         plan: &Plan,
-        params: Vec<Array>,
+        params: Vec<B::Value>,
         optimizer: OptimizerConfig,
         seed: u64,
     ) -> Result<Self> {
         let argnums = plan.candidates.clone();
-        let optimizer = Optimizer::new(optimizer, &params, &argnums)?;
+        let optimizer = Optimizer::new(b, optimizer, &params, &argnums)?;
         Ok(Self {
+            backend: b.clone(),
             params,
             argnums,
             optimizer,
-            rng: crate::mlxc::random::key(seed)?,
+            rng: b.random_key(seed)?,
             seed,
             step: 0,
             last_loss: f32::NAN,
@@ -161,7 +171,7 @@ impl TrainState {
     }
 
     /// What a pass reads. The only way out of here for the three of them.
-    pub fn pass(&self) -> Pass<'_> {
+    pub fn pass(&self) -> Pass<'_, B::Value> {
         Pass {
             params: &self.params,
             argnums: &self.argnums,
@@ -171,7 +181,7 @@ impl TrainState {
 
     /// Which parameters autodiff differentiates now, as positions.
     /// Every parameter, in `Plan::paths` order.
-    pub fn params(&self) -> &[Array] {
+    pub fn params(&self) -> &[B::Value] {
         &self.params
     }
 
@@ -221,13 +231,13 @@ impl TrainState {
     /// Over the numbers the run holds: a packed quantized weight is
     /// words, not weights, and is left out.
     pub fn param_norm(&self) -> Result<f32> {
-        let numbers: Vec<Array> = self
+        let numbers: Vec<B::Value> = self
             .params
             .iter()
             .filter(|array| array.dtype() != Dtype::Uint32)
             .cloned()
             .collect();
-        global_norm(&numbers)
+        global_norm(&self.backend, &numbers)
     }
 
     /// What update rule this run uses, as data.
@@ -243,7 +253,7 @@ impl TrainState {
     /// function of the new seed alone.
     pub fn set_seed(&mut self, seed: u64) -> Result<()> {
         self.seed = seed;
-        self.rng = crate::mlxc::random::key(seed)?;
+        self.rng = self.backend.random_key(seed)?;
         Ok(())
     }
 
@@ -313,7 +323,7 @@ impl TrainState {
              from a file with the scales that read it, and numbers put here would not. A base \
              that is to be moved is declared in bf16."
         );
-        let array = tensor.to_array()?;
+        let array = self.backend.upload(tensor)?;
         anyhow::ensure!(
             array.shape() == self.params[index].shape(),
             "parameter {path:?}: given shape {:?} is not {:?}",
@@ -323,8 +333,8 @@ impl TrainState {
         // Converted rather than refused, for the reason importing is: the
         // boundary carries f32 and a parameter may be held in something
         // else, so what a caller can say is the numbers, not the width.
-        let array = array.as_dtype(self.params[index].dtype())?;
-        eval(std::iter::once(&array))?;
+        let array = self.backend.cast(&array, self.params[index].dtype())?;
+        self.backend.sync(std::iter::once(&array))?;
         self.params[index] = array;
         Ok(())
     }
@@ -343,7 +353,7 @@ impl TrainState {
             .with_context(|| format!("no parameter named {path:?}"))?;
         let array = &self.params[index];
         if array.dtype() != Dtype::Uint32 {
-            return to_tensor(array);
+            return self.backend.download(array);
         }
         let packed = plan.packed.get(&index).with_context(|| {
             format!(
@@ -351,14 +361,14 @@ impl TrainState {
                  reads, so nothing says how to read it back as numbers"
             )
         })?;
-        let numbers = dequantize(
+        let numbers = self.backend.dequantize(
             array,
             &self.params[packed.scales],
             packed.biases.map(|i| &self.params[i]),
             packed.quantization,
             None,
         )?;
-        to_tensor(&numbers)
+        self.backend.download(&numbers)
     }
 
     /// One optimizer step from a loss and its gradients, as a transaction:
@@ -388,31 +398,37 @@ impl TrainState {
     /// has to see the same sequence. What does not move is the parameters
     /// and the optimizer's slots, so a policy that lowers the rate and
     /// carries on has something clean to carry on from.
-    pub fn advance(&mut self, loss: &Array, grads: &[Array]) -> Result<f32> {
+    pub fn advance(&mut self, loss: &B::Value, grads: &[B::Value]) -> Result<f32> {
         let outcome = self.outcome(loss, grads)?;
         Ok(self.commit(outcome))
     }
 
     /// What one step comes to, built and evaluated in full, with none of
     /// it this state's yet.
-    fn outcome(&self, loss: &Array, grads: &[Array]) -> Result<StepOutcome> {
-        let loss = loss.item::<f32>()?;
-        let (rng, _) = crate::mlxc::random::split(&self.rng, 2)?;
+    fn outcome(&self, loss: &B::Value, grads: &[B::Value]) -> Result<StepOutcome<B>> {
+        let b = &self.backend;
+        let loss = b.item(loss)?;
+        let rng = b.run(&Prim::SplitKey(0), &[&self.rng])?;
         if !loss.is_finite() {
-            return StepOutcome::skipped(rng, loss, f32::NAN);
+            return StepOutcome::skipped(b, rng, loss, f32::NAN);
         }
-        let norm = global_norm(grads)?;
+        let norm = global_norm(b, grads)?;
         if !norm.is_finite() {
-            return StepOutcome::skipped(rng, loss, norm);
+            return StepOutcome::skipped(b, rng, loss, norm);
         }
 
-        let grads: Vec<Array> = match self.optimizer.config().clip() {
-            Some(max) if norm > max => scaled(grads, max / norm)?,
+        let grads: Vec<B::Value> = match self.optimizer.config().clip() {
+            Some(max) if norm > max => scaled(b, grads, max / norm)?,
             _ => grads.to_vec(),
         };
         let mut params = self.params.clone();
         let optimizer = self.optimizer.next(&mut params, &self.argnums, &grads)?;
-        eval(params.iter().chain(optimizer.arrays()).chain(std::iter::once(&rng)))?;
+        b.sync(
+            params
+                .iter()
+                .chain(optimizer.arrays())
+                .chain(std::iter::once(&rng)),
+        )?;
         Ok(StepOutcome {
             rng,
             loss,
@@ -424,7 +440,7 @@ impl TrainState {
     /// Makes a step's outcome this state's. Cannot fail, which is what lets
     /// everything that can fail happen first: whether or not the update is
     /// taken, the counters and the RNG move exactly once.
-    fn commit(&mut self, outcome: StepOutcome) -> f32 {
+    fn commit(&mut self, outcome: StepOutcome<B>) -> f32 {
         if let Some((params, optimizer)) = outcome.update {
             self.params = params;
             self.optimizer = optimizer;
@@ -453,8 +469,8 @@ impl TrainState {
     ///
     /// The RNG does not move. A draw belongs to a step, and this is a
     /// fraction of one; the step that applies these makes the draw.
-    pub fn accumulate(&mut self, loss: &Array, grads: &[Array]) -> Result<f32> {
-        let value = loss.item::<f32>()?;
+    pub fn accumulate(&mut self, loss: &B::Value, grads: &[B::Value]) -> Result<f32> {
+        let value = self.backend.item(loss)?;
         anyhow::ensure!(
             grads.len() == self.argnums.len(),
             "these gradients are for {} parameters and {} are differentiated",
@@ -465,7 +481,7 @@ impl TrainState {
             return Ok(value);
         }
 
-        self.accumulated.add(value, grads)?;
+        self.accumulated.add(&self.backend, value, grads)?;
         Ok(value)
     }
 
@@ -480,7 +496,8 @@ impl TrainState {
         };
         // A step that fails leaves the run as it was, and that includes
         // what was waiting for it.
-        let loss = self.advance(&Array::from_f32(mean)?, &grads)?;
+        let mean = self.backend.f32(mean)?;
+        let loss = self.advance(&mean, &grads)?;
         self.accumulated = Accumulator::default();
         Ok(loss)
     }
@@ -536,7 +553,9 @@ impl TrainState {
             seed: self.seed,
             run,
         };
-        Ok(checkpoint::write(dir, state)?.display().to_string())
+        Ok(checkpoint::write(&self.backend, dir, state)?
+            .display()
+            .to_string())
     }
 
     /// Restores state written by [`TrainState::save`], refusing anything
@@ -551,7 +570,7 @@ impl TrainState {
     /// checked" is a fact about the types rather than a claim in a comment:
     /// an [`checkpoint::Accepted`] only exists if every check passed.
     pub fn restore(&mut self, plan: &Plan, dir: &str) -> Result<String> {
-        let accepted = checkpoint::read(dir)?.accept(&checkpoint::Run {
+        let accepted = checkpoint::read(&self.backend, dir)?.accept(&checkpoint::Run {
             plan,
             params: &self.params,
             argnums: &self.argnums,
@@ -560,7 +579,7 @@ impl TrainState {
 
         // Everything is here and consistent; make it real before touching
         // this state, so a failure below cannot leave it half restored.
-        eval(
+        self.backend.sync(
             accepted
                 .params
                 .iter()
@@ -593,10 +612,14 @@ mod tests {
     use crate::plan::Weights;
     use crate::tensor::{Tensor, Values};
 
-    fn open(which: (String, String), optimizer: OptimizerConfig) -> (Plan, TrainState) {
+    use crate::backend::testing::{backend, f32s};
+    use crate::backend::Selected;
+
+    fn open(which: (String, String), optimizer: OptimizerConfig) -> (Plan, TrainState<Selected>) {
         let (config, weights) = which;
-        let (plan, params) = Plan::open(&config, Weights::Inline(&weights)).unwrap();
-        let state = TrainState::new(&plan, params, optimizer, 0).unwrap();
+        let b = backend();
+        let (plan, params) = Plan::open(&b, &config, Weights::Inline(&weights)).unwrap();
+        let state = TrainState::new(&b, &plan, params, optimizer, 0).unwrap();
         (plan, state)
     }
 
@@ -623,23 +646,36 @@ mod tests {
     }
 
     /// One step, the way a session takes it.
-    fn step(plan: &Plan, state: &mut TrainState, rows: &[f32]) -> f32 {
+    fn step(plan: &Plan, state: &mut TrainState<Selected>, rows: &[f32]) -> f32 {
+        let b = backend();
         let batch = fixtures::batch_x(rows);
-        let fields = plan.bind(&batch).unwrap();
+        let fields = plan.bind(&b, &batch).unwrap();
         let (loss, grads, _) =
-            executor::differentiate(plan, state.pass(), &fields, &Taps::new()).unwrap();
+            executor::differentiate(&b, plan, state.pass(), &fields, &Taps::new()).unwrap();
         state.advance(&loss, &grads).unwrap()
     }
 
-    fn open_quantized(dir: &std::path::Path) -> (Plan, TrainState) {
-        let files = std::collections::BTreeMap::from([("m".to_string(), fixtures::quantized::file(dir, true))]);
-        let (plan, params) =
-            Plan::open(&fixtures::quantized::config(), Weights::Pretrained { files: &files, fresh: &[] }).unwrap();
-        let state = TrainState::new(&plan, params, sgd(0.1), 0).unwrap();
+    fn open_quantized(dir: &std::path::Path) -> (Plan, TrainState<Selected>) {
+        let b = backend();
+        let files = std::collections::BTreeMap::from([(
+            "m".to_string(),
+            fixtures::quantized::file(dir, true),
+        )]);
+        let (plan, params) = Plan::open(
+            &b,
+            &fixtures::quantized::config(),
+            Weights::Pretrained {
+                files: &files,
+                fresh: &[],
+            },
+        )
+        .unwrap();
+        let state = TrainState::new(&b, &plan, params, sgd(0.1), 0).unwrap();
         (plan, state)
     }
 
-    fn step_quantized(plan: &Plan, state: &mut TrainState) -> f32 {
+    fn step_quantized(plan: &Plan, state: &mut TrainState<Selected>) -> f32 {
+        let b = backend();
         let batch: std::collections::BTreeMap<_, _> = [fixtures::field(
             "x",
             &[2, fixtures::quantized::D_IN as i32],
@@ -647,8 +683,9 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let fields = plan.bind(&batch).unwrap();
-        let (loss, grads, _) = executor::differentiate(plan, state.pass(), &fields, &Taps::new()).unwrap();
+        let fields = plan.bind(&b, &batch).unwrap();
+        let (loss, grads, _) =
+            executor::differentiate(&b, plan, state.pass(), &fields, &Taps::new()).unwrap();
         state.advance(&loss, &grads).unwrap()
     }
 
@@ -703,11 +740,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (plan, mut state) = open_quantized(dir.path());
 
-        let numbers: Vec<Array> = ["m.proj.scales", "m.proj.biases", "m.emb.weight", "m.head.weight"]
-            .iter()
-            .map(|path| state.fetch(&plan, path).unwrap().to_array().unwrap())
-            .collect();
-        let want = crate::optimizer::global_norm(&numbers).unwrap();
+        let b = backend();
+        let numbers: Vec<crate::backend::testing::V> = [
+            "m.proj.scales",
+            "m.proj.biases",
+            "m.emb.weight",
+            "m.head.weight",
+        ]
+        .iter()
+        .map(|path| b.upload(&state.fetch(&plan, path).unwrap()).unwrap())
+        .collect();
+        let want = crate::optimizer::global_norm(&b, &numbers).unwrap();
         assert!((state.param_norm().unwrap() - want).abs() < 1e-3 * want.max(1.0));
 
         let words = Tensor {
@@ -796,10 +839,10 @@ mod tests {
         let first = state.rng.clone();
         state.set_seed(7).unwrap();
         assert_eq!(state.seed(), 7);
-        let seven = crate::tensor::to_tensor(state.pass().rng).unwrap();
+        let seven = backend().download(state.pass().rng).unwrap();
         state.set_seed(0).unwrap();
-        let zero = crate::tensor::to_tensor(state.pass().rng).unwrap();
-        assert_eq!(values(&zero), values(&crate::tensor::to_tensor(&first).unwrap()));
+        let zero = backend().download(state.pass().rng).unwrap();
+        assert_eq!(values(&zero), values(&backend().download(&first).unwrap()));
         assert_ne!(values(&seven), values(&zero));
     }
 
@@ -967,9 +1010,9 @@ mod tests {
     #[test]
     fn a_part_that_fails_to_add_leaves_what_was_accumulated() {
         let (_, mut state) = open(fixtures::scaled_mean(), sgd(0.5));
-        let loss = Array::from_f32(1.0).unwrap();
-        let fits = [Array::from_slice(&[1.0f32, 1.0], &[2]).unwrap()];
-        let does_not = [Array::from_slice(&[1.0f32, 1.0, 1.0], &[3]).unwrap()];
+        let loss = f32s(&[1.0], &[]);
+        let fits = [f32s(&[1.0, 1.0], &[2])];
+        let does_not = [f32s(&[1.0, 1.0, 1.0], &[3])];
 
         state.accumulate(&loss, &fits).unwrap();
         assert!(state.accumulate(&loss, &does_not).is_err(), "2 and 3 do not add");

@@ -17,8 +17,8 @@
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
+use crate::backend::{Mode, Quantization};
 use crate::graph::{parse_ref, Graph, InputSpec, NodeSpec, Ref};
-use crate::mlxc::quantized::{Mode, Quantization};
 use crate::tensor::{dtype_named, Dtype};
 
 /// The quantizations MLX has kernels for, as `lib/torobi/shape.rb` lists
@@ -242,9 +242,16 @@ impl Op {
                     GROUP_SIZES.contains(&group_size),
                     "quantized_matmul: group_size must be one of {GROUP_SIZES:?}, got {group_size}"
                 );
-                anyhow::ensure!(BITS.contains(&bits), "quantized_matmul: bits must be one of {BITS:?}, got {bits}");
-                let mode = Mode::parse(&string(attributes, "mode")?).map_err(|e| anyhow::anyhow!("{}", e.what()))?;
-                Op::QuantizedMatmul(Quantization { group_size, bits, mode })
+                anyhow::ensure!(
+                    BITS.contains(&bits),
+                    "quantized_matmul: bits must be one of {BITS:?}, got {bits}"
+                );
+                let mode = Mode::parse(&string(attributes, "mode")?)?;
+                Op::QuantizedMatmul(Quantization {
+                    group_size,
+                    bits,
+                    mode,
+                })
             }
             "take" => Op::Take,
             "layer_norm" => Op::LayerNorm {

@@ -230,6 +230,21 @@ class LifecycleTest < Minitest::Test
     assert_operator Torobi::Memory.clear_cache!, :>, 0, "clearing gives it back"
   end
 
+  # A thousand steps hold the same memory as a hundred: nothing a step
+  # makes outlives it (docs/plan.md section 12, item 7). Read after the
+  # steps rather than during one, since a step's own buffers are its own.
+  def test_a_thousand_steps_hold_active_memory_flat
+    Torobi::Session.open(config, weights: weights) do |s|
+      100.times { s.step!(batch) }
+      after_hundred = Torobi::Memory.active
+      900.times { s.step!(batch) }
+
+      assert_equal after_hundred, Torobi::Memory.active,
+                   "active memory grew over 900 more steps"
+      assert_equal 1000, s.step
+    end
+  end
+
   def test_the_peak_can_be_forgotten_and_the_limit_set
     Torobi::Session.open(config, weights: weights) { |s| s.step!(batch) }
     Torobi::Memory.reset_peak!

@@ -131,3 +131,37 @@ jobs:
         run: |
           cargo test -p torobi-engine --locked --no-run
           cargo build -p torobi-engine --locked --bin torobi-engine
+
+  wgpu:
+    # Linux without a GPU, on lavapipe: Mesa's software Vulkan. The wgpu
+    # backend's kernels are WGSL compiled at run time, so what this holds
+    # is that every kernel compiles and computes what the engine's tests
+    # say, on a Vulkan that is not the author's RADV (docs/wgpu.md 3.8 and
+    # Phase 3). lavapipe binds 128 MiB at most, which the fixtures are
+    # well under; the real models are the oracle tasks, which need a GPU.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - name: Cache what cargo builds
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-wgpu-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-wgpu-
+
+      - name: Run the engine's tests on lavapipe
+        env:
+          # Admits the software adapter; without it a machine with no GPU
+          # is refused, which is right everywhere but here.
+          TOROBI_SOFTWARE_GPU: "1"
+        run: cargo test -p torobi-engine --locked --no-default-features --features wgpu -- --test-threads=1

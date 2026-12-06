@@ -128,12 +128,6 @@ pub(crate) fn check(status: c_int, operation: &str) -> Result<()> {
     }
 }
 
-/// Drops whatever MLX last said on this thread, for a caller that already
-/// knows a better reason for the failure (a closure's own error).
-pub(crate) fn forget_said() {
-    SAID.with(|slot| slot.borrow_mut().take());
-}
-
 /// MLX's report, as mlx-c would deliver it, for tests that stage a failure
 /// MLX cannot be made to produce on this machine.
 #[cfg(test)]
@@ -145,7 +139,7 @@ pub(crate) fn report(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mlxc::Array;
+    use crate::backend::mlx::mlxc::Array;
     use crate::runtime;
 
     /// The marker that tells a copy of this test binary it is the child.
@@ -162,7 +156,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "mlxc::error::tests::child_an_mlx_failure_comes_back",
+                "backend::mlx::mlxc::error::tests::child_an_mlx_failure_comes_back",
                 "--ignored",
                 "--test-threads=1",
             ])

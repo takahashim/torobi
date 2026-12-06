@@ -5,6 +5,17 @@ edition = "2021"
 description = "Torobi's execution engine: interprets GraphConfig on MLX"
 license = "MIT"
 
+[features]
+# Which backend computes (docs/wgpu.md section 3.3). One per binary for
+# now; `mlx` is Apple's framework through mlx-c, and needs the prefix
+# `TOROBI_MLX_PREFIX` names at build time.
+default = ["mlx"]
+mlx = []
+# Vulkan (Linux) or Metal (macOS) through wgpu, with kernels in WGSL. The
+# build's backend is `mlx` when both are on; `--no-default-features
+# --features wgpu` makes this one the backend.
+wgpu = ["dep:wgpu", "dep:pollster", "dep:half"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -12,6 +23,19 @@ anyhow = "1"
 # The config digest a checkpoint records, computed over the same bytes
 # the Ruby side hashed.
 sha2 = "0.10"
+
+# The wgpu backend (src/backend/wgpu/). wgpu's own features pick the GPU
+# API per platform below; pollster drives its futures (adapter requests,
+# buffer maps); half converts f16 on the host.
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"], optional = true }
+pollster = { version = "0.4", optional = true }
+half = { version = "2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"], optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"], optional = true }
 
 # MLX is reached through mlx-c, bound in this crate (src/mlxc/) from the
 # headers and archives of the prefix build.rs is pointed at. No Rust crate

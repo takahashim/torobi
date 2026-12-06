@@ -23,69 +23,19 @@ use super::error::{check, Exception, Result};
 use super::handle::{NoArray, Stream, Vector};
 use super::{sys, Array, Dtype};
 
-/// How the values in a group are mapped to the integers that stand for
-/// them. Only `affine` (`q = round((w - bias) / scale)`), which is what
-/// every published `*-4bit` checkpoint uses; MLX also has the block
-/// floating-point modes (`mxfp4`, `mxfp8`, `nvfp4`), which carry no bias
-/// and are not read anywhere here yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    Affine,
-}
-
-impl Mode {
-    /// The mode by the name a checkpoint's `config.json` gives it.
-    pub fn parse(name: &str) -> Result<Mode> {
-        match name {
-            "affine" => Ok(Mode::Affine),
-            other => Err(Exception::custom(format!(
-                "quantization mode {other:?} is not one this engine reads; affine is"
-            ))),
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Affine => "affine",
-        }
-    }
-
-    fn as_cstr(self) -> &'static CStr {
-        match self {
-            Mode::Affine => c"affine",
-        }
-    }
-}
-
-/// What a quantized matrix was made with, which every call that reads it
-/// has to be told again: nothing in the three arrays says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Quantization {
-    /// How many consecutive values along the last axis share one scale
-    /// and one bias. MLX's kernels exist for 32, 64 and 128.
-    pub group_size: i32,
-    /// Bits per value. MLX's kernels exist for 2, 3, 4, 5, 6 and 8.
-    pub bits: i32,
-    pub mode: Mode,
-}
-
-impl Quantization {
-    /// How many values one `u32` of the packed weight holds, which is what
-    /// turns the packed shape `[d_out, d_in × bits / 32]` back into
-    /// `[d_out, d_in]`.
-    pub fn values_per_word(self) -> i32 {
-        32 / self.bits
-    }
-}
+pub use crate::backend::{Mode, Quantization};
 
 /// A matrix as `quantize` leaves it: packed `u32` values of shape
 /// `[d_out, d_in × bits / 32]`, and a scale and bias per group of shape
 /// `[d_out, d_in / group_size]` in the matrix's own dtype. The biases are
 /// what the affine mode has and the block floating-point modes do not.
-pub struct Quantized {
-    pub weight: Array,
-    pub scales: Array,
-    pub biases: Option<Array>,
+pub type Quantized = crate::backend::Quantized<Array>;
+
+/// The mode by the name mlx-c takes it.
+fn mode_cstr(mode: Mode) -> &'static CStr {
+    match mode {
+        Mode::Affine => c"affine",
+    }
 }
 
 fn some(value: i32) -> sys::mlx_optional_int {
@@ -114,7 +64,7 @@ pub fn quantize(w: impl AsRef<Array>, quantization: Quantization) -> Result<Quan
                 w.as_ref().as_raw(),
                 some(quantization.group_size),
                 some(quantization.bits),
-                quantization.mode.as_cstr().as_ptr(),
+                mode_cstr(quantization.mode).as_ptr(),
                 none.as_raw(),
                 stream.as_raw(),
             )
@@ -155,7 +105,7 @@ pub fn dequantize(
             b,
             some(quantization.group_size),
             some(quantization.bits),
-            quantization.mode.as_cstr().as_ptr(),
+            mode_cstr(quantization.mode).as_ptr(),
             none.as_raw(),
             dtype_or_default(dtype),
             stream,
@@ -191,7 +141,7 @@ pub fn quantized_matmul(
             transpose,
             some(quantization.group_size),
             some(quantization.bits),
-            quantization.mode.as_cstr().as_ptr(),
+            mode_cstr(quantization.mode).as_ptr(),
             stream,
         )
     })
@@ -200,7 +150,6 @@ pub fn quantized_matmul(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mlxc::transforms::value_and_grad_with_argnums;
     use crate::runtime;
 
     fn run<R>(f: impl FnOnce() -> Result<R>) -> R {
@@ -302,9 +251,18 @@ mod tests {
     /// 128 of those roundings summed came to 2 % where one rounding of
     /// the output is 0.4 %, which is what the first version of this test
     /// found (2026-11-08).
+    ///
+    /// MLX's CPU kernel is the exception: it unpacks a bf16 matrix's
+    /// weights in bf16, so against a CPU-only MLX (docs/wgpu.md, Phase 1)
+    /// the bf16 case is held to the 2 % that rounding costs.
     #[test]
     fn quantized_matmul_is_the_matmul_of_the_dequantized_weight() {
-        for (dtype, tolerance) in [(Dtype::Float32, 1e-4), (Dtype::Bfloat16, 1e-2)] {
+        let bf16_tolerance = if env!("TOROBI_MLX_PLATFORM").contains("cpu") {
+            3e-2
+        } else {
+            1e-2
+        };
+        for (dtype, tolerance) in [(Dtype::Float32, 1e-4), (Dtype::Bfloat16, bf16_tolerance)] {
             let (got, want) = run(|| {
                 let w = matrix(8, 128)?.as_dtype(dtype)?;
                 let x = Array::from_slice(&weight(3, 128), &[3, 128])?.as_dtype(dtype)?;
@@ -319,69 +277,6 @@ mod tests {
             });
             close(&got, &want, tolerance);
         }
-    }
-
-    /// d/dx of sum(x Wᵀ) is a row of column sums of W, for every row of
-    /// x: the gradient a LoRA's activations need, and the one MLX has.
-    #[test]
-    fn the_gradient_with_respect_to_x_comes_back() {
-        let (grad, shape, want) = run(|| {
-            let q = quantize(matrix(8, 128)?, FOUR_BIT_G64)?;
-            let x = Array::from_slice(&weight(3, 128), &[3, 128])?;
-            let unpacked = dequantize(&q.weight, &q.scales, q.biases.as_ref(), FOUR_BIT_G64, None)?;
-            let want = values(&unpacked.sum_axes(&[0], false)?);
-            let biases = q.biases.as_ref();
-            let f = |inputs: &[Array]| -> Result<Vec<Array>> {
-                Ok(vec![quantized_matmul(&inputs[0], &q.weight, &q.scales, biases, true, FOUR_BIT_G64)?.sum(false)?])
-            };
-            let (_, grads) = value_and_grad_with_argnums(f, &[0])(std::slice::from_ref(&x))?;
-            Ok((values(&grads[0]), grads[0].shape().to_vec(), want))
-        });
-        assert_eq!(shape, vec![3, 128]);
-        for row in grad.chunks(128) {
-            close(row, &want, 1e-4);
-        }
-    }
-
-    /// There is no gradient to the packed weight, and MLX is the one that
-    /// says so. This is the fact docs/qlora.md section 3.2 rests on: a
-    /// quantized weight cannot be trained, so a graph that declares one
-    /// trainable is refused before MLX would be asked.
-    #[test]
-    fn the_gradient_with_respect_to_the_packed_weight_is_mlx_s_refusal() {
-        let said = run(|| {
-            let q = quantize(matrix(8, 128)?, FOUR_BIT_G64)?;
-            let x = Array::from_slice(&weight(3, 128), &[3, 128])?;
-            let biases = q.biases.expect("affine has biases");
-            let f = |inputs: &[Array]| -> Result<Vec<Array>> {
-                Ok(vec![quantized_matmul(&inputs[0], &inputs[1], &inputs[2], Some(&inputs[3]), true, FOUR_BIT_G64)?
-                    .sum(false)?])
-            };
-            let refused = value_and_grad_with_argnums(f, &[1])(&[x, q.weight, q.scales, biases]);
-            Ok(refused.err().map(|e| e.what().to_string()))
-        });
-        assert!(said.is_some(), "MLX differentiated a packed weight");
-    }
-
-    /// The scales and biases do have a gradient in MLX. Torobi does not
-    /// train them either, and that is Torobi's policy rather than MLX's
-    /// limit, which is why this is pinned next to the refusal above: if
-    /// MLX ever stops handing these back, section 3.2 has to change with
-    /// this test, not quietly.
-    #[test]
-    fn the_gradients_with_respect_to_scales_and_biases_are_mlx_s_to_give() {
-        let shapes = run(|| {
-            let q = quantize(matrix(8, 128)?, FOUR_BIT_G64)?;
-            let x = Array::from_slice(&weight(3, 128), &[3, 128])?;
-            let biases = q.biases.expect("affine has biases");
-            let f = |inputs: &[Array]| -> Result<Vec<Array>> {
-                Ok(vec![quantized_matmul(&inputs[0], &inputs[1], &inputs[2], Some(&inputs[3]), true, FOUR_BIT_G64)?
-                    .sum(false)?])
-            };
-            let (_, grads) = value_and_grad_with_argnums(f, &[2, 3])(&[x, q.weight, q.scales, biases])?;
-            Ok(grads.iter().map(|g| (g.dtype(), g.shape().to_vec())).collect::<Vec<_>>())
-        });
-        assert_eq!(shapes, vec![(Dtype::Float32, vec![8, 2]), (Dtype::Float32, vec![8, 2])]);
     }
 
     /// A last dimension the group size does not divide is MLX's refusal,
@@ -399,7 +294,7 @@ mod tests {
         assert_eq!(Mode::parse("affine").unwrap(), Mode::Affine);
         assert_eq!(Mode::Affine.name(), "affine");
         let said = Mode::parse("mxfp4").unwrap_err();
-        assert!(said.what().contains("mxfp4"), "{}", said.what());
+        assert!(format!("{said:#}").contains("mxfp4"), "{said:#}");
         assert_eq!(FOUR_BIT_G64.values_per_word(), 8);
     }
 }

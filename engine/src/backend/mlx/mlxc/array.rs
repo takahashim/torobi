@@ -93,25 +93,9 @@ impl Drop for Out {
     }
 }
 
-/// MLX's dtypes, under the names mlx-rs gave them, since those names reach
-/// messages and checkpoints' error text through `{:?}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Dtype {
-    Bool,
-    Uint8,
-    Uint16,
-    Uint32,
-    Uint64,
-    Int8,
-    Int16,
-    Int32,
-    Int64,
-    Float16,
-    Float32,
-    Float64,
-    Bfloat16,
-    Complex64,
-}
+/// The engine's dtypes (`crate::backend::Dtype`), which are MLX's under
+/// the names mlx-rs gave them; what is here is the mapping to mlx-c's.
+pub use crate::backend::Dtype;
 
 impl Dtype {
     /// Both directions of the mapping, in one place. A `#[repr(u32)]` enum
@@ -428,11 +412,13 @@ mod tests {
     #[test]
     fn a_constructor_that_fails_is_an_error_where_it_failed() {
         let said = run(|| {
-            crate::mlxc::error::report("cudaMallocManaged(&data, size) failed");
-            Ok(Array::made("mlx_array_new_float32", || unsafe { sys::mlx_array_new() })
-                .unwrap_err()
-                .what()
-                .to_string())
+            crate::backend::mlx::mlxc::error::report("cudaMallocManaged(&data, size) failed");
+            Ok(
+                Array::made("mlx_array_new_float32", || unsafe { sys::mlx_array_new() })
+                    .unwrap_err()
+                    .what()
+                    .to_string(),
+            )
         });
         assert!(said.starts_with("cudaMallocManaged"), "{said}");
     }

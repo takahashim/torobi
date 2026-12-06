@@ -55,7 +55,7 @@ module Torobi
       probe = Probe.current
       return if probe.ok?
 
-      raise Torobi::EngineUnavailable, "MLX cannot start on this machine: #{probe.reason}"
+      raise Torobi::EngineUnavailable, "the engine cannot start on this machine: #{probe.reason}"
     end
 
     # Whether MLX could initialize, as one process found out: its pid, and
@@ -123,7 +123,8 @@ module Torobi
           return "initializing its device ended a probe process rather than raising. " \
                  "Torobi needs a working GPU for the backend it was built against: " \
                  "Metal on Apple silicon, or an NVIDIA card and its driver " \
-                 "elsewhere; see docs/vendoring.md."
+                 "elsewhere for MLX; a Vulkan driver for wgpu (docs/wgpu.md); " \
+                 "see docs/vendoring.md."
         end
 
         # An unrescued Ruby exception prints as "-e:12:in '<main>': message".

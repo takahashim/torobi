@@ -8,8 +8,15 @@ publish = false
 name = "torobi"
 crate-type = ["cdylib"]
 
+[features]
+# Which backend the engine computes with (docs/wgpu.md 3.3): one per
+# extension. extconf.rb picks from TOROBI_BACKEND.
+default = ["mlx"]
+mlx = ["torobi-engine/mlx"]
+wgpu = ["torobi-engine/wgpu"]
+
 [dependencies]
-torobi-engine = { path = "../../engine" }
+torobi-engine = { path = "../../engine", default-features = false }
 # The narrow waist: magnus for the Ruby objects, rb-sys for the one thing
 # magnus does not cover (releasing the GVL around a long computation).
 # The `rb-sys` feature brings `magnus::rb_sys::protect`, which is how a raw

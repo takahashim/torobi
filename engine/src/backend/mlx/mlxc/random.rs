@@ -57,7 +57,7 @@ pub fn bernoulli(p: &Array, shape: &[i32], key: &Array) -> Result<Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mlxc::Dtype;
+    use crate::backend::mlx::mlxc::Dtype;
     use crate::runtime;
 
     fn run<R>(f: impl FnOnce() -> Result<R>) -> R {
