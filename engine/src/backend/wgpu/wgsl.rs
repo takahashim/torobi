@@ -165,6 +165,16 @@ fn exp_f32(x: f32) -> f32 {
         + 4.1665795894e-2) * r + 1.6666665459e-1) * r + 5.0000001201e-1) * r * r + r + 1.0;
     return ldexp(p, i32(n));
 }
+// log(1 + x) where x may be small: log1p(x) = 2 atanh(x / (2 + x)), the
+// odd series through y^9 when |x| < 1/16 (|y| < 1/32, the next term is
+// below 1e-14 of y); the driver's log is held only to 2^-21 absolute near
+// 1, which is all of a small x.
+fn log1p_f32(x: f32) -> f32 {
+    if (abs(x) >= 0.0625) { return log(1.0 + x); }
+    let y = x / (2.0 + x);
+    let y2 = y * y;
+    return 2.0 * y * (1.0 + y2 * (0.33333333 + y2 * (0.2 + y2 * (0.14285714 + y2 * 0.11111111))));
+}
 // a + b and its rounding error (Knuth's TwoSum), for sums that carry
 // what they round away. `oz` is 0, but not to the compiler: without the
 // xor, Mesa takes `s - a` for `b` and folds the error to 0.
@@ -791,6 +801,29 @@ pub fn reduce_by_thread(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     program(&[("load_a", dtype, ct)], Some((ct.dtype(), ct)), &body)
 }
 
+/// The sum of `exp(x - m)` over a row, after `m = block_max(..)`: the
+/// terms at the maximum are exactly 1 and only counted, into `c`, and the
+/// rest are summed apart, into `s`, so that `z = c + s` rounds once. Summed
+/// together, a 1 in one thread's running sum rounds each small term to the
+/// ulp of 1, and a confident row's `p - 1` (its gradient at the target,
+/// or its loss `log z`) is made of nothing else.
+/// The rest is summed with its rounding carried (`acc_add`, `block_sum2`):
+/// plainly summed, a thread that holds one large term drops the half-ulp
+/// of each tiny one after it, a biased scale error of about 10 ulp on
+/// every probability of the row.
+const EXP_SUM: &str = "    var c = 0.0;
+    var acc = vec2<f32>(0.0);
+    let oz = r >> 31u;
+    for (var j = li; j < r; j = j + 256u) {
+        let d = load_a(base + j) - m;
+        if (d == 0.0) { c = c + 1.0; } else { acc = acc_add(acc, exp_f32(d), oz); }
+    }
+    c = block_sum(c, li);
+    let s2 = block_sum2(acc, li, oz);
+    let s = s2.x + s2.y;
+    let z = c + s;
+";
+
 /// Softmax over each row, in f32; `meta = [rows, r]`.
 pub fn softmax(dtype: Dtype) -> Result<String> {
     let body = format!(
@@ -802,10 +835,7 @@ pub fn softmax(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp_f32(load_a(base + j) - m) / s); }}
+{EXP_SUM}    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp_f32(load_a(base + j) - m) / z); }}
 }}
 ",
         block_ops(Ct::F32)
@@ -824,10 +854,7 @@ pub fn logsumexp(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    if (li == 0u) {{ out[row] = bitcast<u32>(log(s) + m); }}
+{EXP_SUM}    if (li == 0u) {{ out[row] = bitcast<u32>(m + log1p_f32((c - 1.0) + s)); }}
 }}
 ",
         block_ops(Ct::F32)
@@ -847,13 +874,10 @@ pub fn cross_entropy(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    if (li == 0u) {{
+{EXP_SUM}    if (li == 0u) {{
         var t = load_b(row);
         if (t < 0) {{ t = t + i32(r); }}
-        out[row] = bitcast<u32>(log(s) + m - load_a(base + u32(t)));
+        out[row] = bitcast<u32>((m - load_a(base + u32(t))) + log1p_f32((c - 1.0) + s));
     }}
 }}
 ",
@@ -869,7 +893,7 @@ pub fn cross_entropy(dtype: Dtype) -> Result<String> {
     )
 }
 
-/// `out[row, j] = g[row] · (exp(x[row, j] − m) / s − [j == target])`, the
+/// `out[row, j] = g[row] · (exp(x[row, j] − m) / z − [j == target])`, the
 /// softmax and the one-hot of `cross_entropy`'s gradient in one pass;
 /// `meta = [rows, r]`, a workgroup a row.
 pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
@@ -882,15 +906,15 @@ pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    var t = load_b(row);
+{EXP_SUM}    var t = load_b(row);
     if (t < 0) {{ t = t + i32(r); }}
     let gr = load_c(row);
     for (var j = li; j < r; j = j + 256u) {{
-        var p = exp_f32(load_a(base + j) - m) / s;
-        if (j == u32(t)) {{ p = p - 1.0; }}
+        let e = exp_f32(load_a(base + j) - m);
+        var p = e / z;
+        // p - 1 by itself cancels when the target is near certain; e - c is
+        // exact there, and what is left is the small sum, unrounded by 1.
+        if (j == u32(t)) {{ p = ((e - c) - s) / z; }}
         out[base + j] = encode(gr * p);
     }}
 }}

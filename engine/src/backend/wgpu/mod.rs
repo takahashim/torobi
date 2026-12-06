@@ -1208,6 +1208,59 @@ mod tests {
         }
     }
 
+    /// The rows a trained language model gives, over Qwen's vocabulary,
+    /// against f64 (wgsl.rs, `EXP_SUM`): a near-certain target, whose
+    /// gradient `p - 1` and loss are all in the small terms the 1 at the
+    /// maximum would round away; and a second large term with tiny ones
+    /// behind it, which a thread's plain running sum drops one by one.
+    #[test]
+    fn softmax_and_cross_entropy_keep_what_a_confident_row_is_made_of() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let v = 151_936usize;
+        let mut rng = Lcg(20_261_208);
+        let mut logits = Vec::with_capacity(3 * v);
+        // 0: confident, p(target) about 1 - 1e-4
+        logits.extend(rng.f32s(v, 2.0).iter().map(|x| x - 21.0));
+        // 1: the maximum, a second term at -0.5, the rest e^-18 each
+        logits.extend(rng.f32s(v, 0.5).iter().map(|x| x - 18.0));
+        // 2: a flat row, for the scale of every probability
+        logits.extend(rng.f32s(v, 3.0));
+        let targets = [777i32, 5, 151_000];
+        logits[777] = 0.0;
+        logits[v + 5] = 0.0;
+        logits[v + 100_003] = -0.5;
+        let lv = f32s(&logits, &[3, v as i32]);
+        let tv = i32s(&targets, &[3]);
+        let g = [1.0f32, 1.0, 1.0];
+        let sm = read(&b.run(&Prim::Softmax { axis: -1 }, &[&lv]).unwrap());
+        let ce = read(&b.run(&Prim::CrossEntropy, &[&lv, &tv]).unwrap());
+        let dl = read(&b.run(&Prim::CrossEntropyBackward, &[&lv, &tv, &f32s(&g, &[3])]).unwrap());
+        for r in 0..3 {
+            let row = &logits[r * v..(r + 1) * v];
+            let m = row.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            let z: f64 = row.iter().map(|&x| (x as f64 - m).exp()).sum();
+            let t = targets[r] as usize;
+            let loss = z.ln() + m - row[t] as f64;
+            assert!(((ce[r] as f64 - loss) / loss).abs() < 1e-5, "row {r} loss {} want {loss:e}", ce[r]);
+            let (mut d2, mut g2, mut s2, mut p2) = (0f64, 0f64, 0f64, 0f64);
+            for j in 0..v {
+                let p = (row[j] as f64 - m).exp() / z;
+                let want = p - if j == t { 1.0 } else { 0.0 };
+                d2 += (dl[r * v + j] as f64 - want).powi(2);
+                g2 += want * want;
+                s2 += (sm[r * v + j] as f64 - p).powi(2);
+                p2 += p * p;
+            }
+            let (e_grad, e_soft) = ((d2 / g2).sqrt(), (s2 / p2).sqrt());
+            assert!(e_grad < 3e-7, "row {r}: cross-entropy gradient off by {e_grad:.2e}");
+            assert!(e_soft < 3e-7, "row {r}: softmax off by {e_soft:.2e}");
+            let want_t = (row[t] as f64 - m).exp() / z - 1.0;
+            let e_t = ((dl[r * v + t] as f64 - want_t) / want_t).abs();
+            assert!(e_t < 1e-5, "row {r}: p - 1 at the target off by {e_t:.2e}");
+        }
+    }
+
     /// A long K is split into parts summed apart (`split_k`): the part
     /// boundaries, a K that is not a multiple of 16 (the scalar loads) and
     /// one that is (the vector loads of a full 128 × 128 tile), every
