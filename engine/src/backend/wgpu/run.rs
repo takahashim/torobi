@@ -336,7 +336,7 @@ fn split3(shape: &[i32], axis: usize) -> (usize, usize, usize) {
 
 pub(super) fn alloc(gpu: &Arc<Gpu>, dtype: Dtype, shape: &[i32]) -> Result<Val> {
     let words = wgsl::words(dtype, numel(shape)).max(1);
-    let slab = gpu.pool.take((words * 4) as u64)?;
+    let slab = gpu.take((words * 4) as u64)?;
     Ok(Val::new(slab, dtype, shape.to_vec()))
 }
 

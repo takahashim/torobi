@@ -35,7 +35,7 @@ pub struct Wgpu(Arc<Gpu>);
 
 static GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
 
-fn gpu() -> Result<Arc<Gpu>> {
+pub(super) fn gpu() -> Result<Arc<Gpu>> {
     match GPU.get_or_init(|| Gpu::open().map_err(|e| format!("{e:#}"))) {
         Ok(gpu) => Ok(Arc::clone(gpu)),
         Err(why) => bail!("{why}"),
@@ -118,7 +118,7 @@ impl Val {
                     .expect("the deferred words are not poisoned")
                     .take()
                     .context("a deferred value lost its words")?;
-                let fresh = gpu.pool.take((taken.len().max(1) * 4) as u64)?;
+                let fresh = gpu.take((taken.len().max(1) * 4) as u64)?;
                 if !taken.is_empty() {
                     gpu.write(fresh.buffer(), &host::bytes_of(&taken));
                 }

@@ -1420,3 +1420,22 @@ precision_probe -- --ignored --nocapture`):
 
 **残り**: reduce / softmax / cross-entropy の和も同じ手で二段にできる(短い列の 2〜5 倍はそこ)。
 rpeft-torobi の patch と rpeft の `:vulkan` を提案するかは別の判断。
+
+### 2026-12-06 上限の手前で、submit 待ちの buffer を戻す
+
+a42acb3 で pool の上限判定は「submit 待ち(解放済みだが次の submit まで再利用できない)」の buffer も
+数えるようになった。正しいが、その分だけ早く拒否するようになった: 待ちの量は 1 回の submit が扱う量
+(`BYTES_PER_SUBMIT`、1 GiB)まで溜まりうる。
+
+今は、拒否の原因が待ちの buffer だけのとき(`active + 要求 ≤ 上限`)、pool は呼び手の `settle` を
+1 回呼ぶ。`Gpu::take` の `settle` は `wait`(記録済みを submit して待つ)で、待ちの buffer は cache と
+一緒にドライバへ返り、要求はもう一度試される。上限は超えず、要らない拒否もしない。active だけで
+上限を超える要求は、settle せずに今まで通り拒否する。
+
+Qwen2.5-0.5B f32 LoRA(rows 8 × seq 128、1 step の active の peak 5.756 GiB)を、上限を peak の
+何倍かにして 5 step:
+
+| 上限 | main(a42acb3) | 今 |
+| --- | --- | --- |
+| 1.30 / 1.15 / 1.08 倍 | 通る | 通る(13.4〜13.6 s、差なし) |
+| 1.03 倍 | 拒否(active 4.95 GB、待ち 1.42 GB) | 通る(13.6 s) |
