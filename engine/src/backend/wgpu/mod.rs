@@ -615,6 +615,35 @@ mod tests {
         );
     }
 
+    /// exp is the prelude's, not the driver's (wgsl.rs, `exp_f32`): within
+    /// 2 ulp of f64 from the bottom of f32's range to the top, and the
+    /// edges where it is not a polynomial: NaN, the infinities, overflow
+    /// and underflow.
+    #[test]
+    fn exp_is_within_two_ulp_and_keeps_its_edges() {
+        let b = backend();
+        let xs: Vec<f32> = (0..=40_000).map(|i| -100.0 + i as f32 * (188.0 / 40_000.0)).collect();
+        let got = read(&b.run(&Prim::Exp, &[&f32s(&xs, &[xs.len() as i32])]).unwrap());
+        for (&x, &g) in xs.iter().zip(&got) {
+            let exact = (x as f64).exp();
+            let e = exact as f32;
+            if e == 0.0 || e.is_infinite() || e < f32::MIN_POSITIVE {
+                continue;
+            }
+            let ulp = (f32::from_bits(e.to_bits() + 1) - e) as f64;
+            assert!((g as f64 - exact).abs() <= 2.0 * ulp, "exp({x}) = {g}, f64 says {exact}");
+        }
+        let edges = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 89.0, 88.7, -104.0, 0.0];
+        let got = read(&b.run(&Prim::Exp, &[&f32s(&edges, &[edges.len() as i32])]).unwrap());
+        assert!(got[0].is_nan(), "NaN stays NaN: {}", got[0]);
+        assert_eq!(got[1], f32::INFINITY);
+        assert_eq!(got[2], 0.0);
+        assert_eq!(got[3], f32::INFINITY, "past f32's range");
+        assert!(got[4].is_finite() && got[4] > 1e38, "just inside it: {}", got[4]);
+        assert_eq!(got[5], 0.0, "below the smallest subnormal");
+        assert_eq!(got[6], 1.0);
+    }
+
     #[test]
     fn a_large_matmul_agrees_with_the_host() {
         let b = backend();
@@ -1342,6 +1371,123 @@ mod precision_probe {
     fn median(mut v: Vec<f64>) -> f64 {
         v.sort_by(|a, b| a.partial_cmp(b).unwrap());
         v[v.len() / 2]
+    }
+
+    /// The driver's own transcendental functions against f64, in units in
+    /// the last place of the f32 answer: what WGSL allows is wide (exp
+    /// 3 + 2|x| ulp, log 2^-21 absolute near 1), and the prelude replaces
+    /// a function where the driver's is not good enough.
+    #[test]
+    #[ignore]
+    fn unary_functions_in_ulps() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let mut rng = Lcg(9);
+        let ulps = |got: f32, exact: f64| {
+            let e = exact as f32;
+            let ulp = (f32::from_bits(e.abs().to_bits() + 1) - e.abs()) as f64;
+            (got as f64 - exact).abs() / ulp.max(f32::MIN_POSITIVE as f64)
+        };
+        type F = fn(f64) -> f64;
+        let cases: [(&str, Prim, f64, f64, F); 9] = [
+            ("exp  [-30, 0]", Prim::Exp, -30.0, 0.0, f64::exp),
+            ("exp  [-1, 1]", Prim::Exp, -1.0, 1.0, f64::exp),
+            ("exp  [0, 80]", Prim::Exp, 0.0, 80.0, f64::exp),
+            ("log  [0.5, 2]", Prim::Log, 0.5, 2.0, f64::ln),
+            ("log  [1e-6, 1e6]", Prim::Log, 1e-6, 1e6, f64::ln),
+            ("sqrt [1e-6, 1e6]", Prim::Sqrt, 1e-6, 1e6, f64::sqrt),
+            ("rsqrt [1e-6, 1e6]", Prim::Rsqrt, 1e-6, 1e6, |x| 1.0 / x.sqrt()),
+            ("sigmoid [-20, 20]", Prim::Sigmoid, -20.0, 20.0, |x| 1.0 / (1.0 + (-x).exp())),
+            ("tanh [-5, 5]", Prim::Tanh, -5.0, 5.0, f64::tanh),
+        ];
+        for (label, prim, lo, hi, exact) in cases {
+            let xs: Vec<f32> = (0..200_000).map(|_| (lo + (hi - lo) * rng.next()) as f32).collect();
+            let got = read(&b.run(&prim, &[&f32s(&xs, &[xs.len() as i32])]).unwrap());
+            let mut e: Vec<f64> = xs.iter().zip(&got).map(|(&x, &g)| ulps(g, exact(x as f64))).collect();
+            e.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{label:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", e[e.len() / 2], e[e.len() * 99 / 100], e[e.len() - 1]);
+        }
+    }
+
+    /// The other places a step sums or rounds, against f64: exp (WGSL
+    /// allows 3 + 2|x| ulp), a softmax over Qwen's vocabulary, rms_norm
+    /// over its hidden width, a sum over the leading axis (a bias or a
+    /// gradient over tokens, `reduce_columns`), and the cross-entropy.
+    /// Each beside the same thing done on the host in f32, sequentially.
+    #[test]
+    #[ignore]
+    fn reductions_error_against_f64() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let mut rng = Lcg(5);
+        let rel = |got: f32, exact: f64| (got as f64 - exact).abs() / exact.abs().max(1e-30);
+
+        // exp over the range a softmax feeds it.
+        let xs: Vec<f32> = (0..100_000).map(|_| (-30.0 * rng.next()) as f32).collect();
+        let got = read(&b.run(&Prim::Exp, &[&f32s(&xs, &[xs.len() as i32])]).unwrap());
+        let e_gpu: Vec<f64> = xs.iter().zip(&got).map(|(&x, &g)| rel(g, (x as f64).exp())).collect();
+        let e_host: Vec<f64> = xs.iter().map(|&x| rel(x.exp(), (x as f64).exp())).collect();
+        println!("exp on [-30, 0]: median rel error wgpu {:.2e} (max {:.2e})  host f32 {:.2e} (max {:.2e})",
+                 median(e_gpu.clone()), e_gpu.iter().cloned().fold(0.0, f64::max),
+                 median(e_host.clone()), e_host.iter().cloned().fold(0.0, f64::max));
+
+        // softmax and cross-entropy over the vocabulary: logits ~ N(0, 3).
+        let (rows, v) = (8usize, 151_936usize);
+        let logits: Vec<f32> = (0..rows * v).map(|_| (rng.normal() * 3.0) as f32).collect();
+        let lv = f32s(&logits, &[rows as i32, v as i32]);
+        let sm = read(&b.run(&Prim::Softmax { axis: -1 }, &[&lv]).unwrap());
+        let targets: Vec<i32> = (0..rows).map(|r| (r * 7919 % v) as i32).collect();
+        let ce = read(&b.run(&Prim::CrossEntropy, &[&lv, &crate::backend::testing::i32s(&targets, &[rows as i32])]).unwrap());
+        let (mut e_sm, mut e_sm_host, mut e_ce, mut e_ce_host) = (vec![], vec![], vec![], vec![]);
+        for r in 0..rows {
+            let row = &logits[r * v..(r + 1) * v];
+            let m = row.iter().cloned().fold(f32::MIN, f32::max);
+            let s64: f64 = row.iter().map(|&x| ((x - m) as f64).exp()).sum();
+            let s32 = row.iter().fold(0f32, |s, &x| s + (x - m).exp());
+            for j in (0..v).step_by(97) {
+                let exact = ((row[j] - m) as f64).exp() / s64;
+                e_sm.push(rel(sm[r * v + j], exact));
+                e_sm_host.push(rel((row[j] - m).exp() / s32, exact));
+            }
+            let t = targets[r] as usize;
+            let exact = s64.ln() + m as f64 - row[t] as f64;
+            e_ce.push(rel(ce[r], exact));
+            e_ce_host.push(rel(s32.ln() + m - row[t], exact));
+        }
+        println!("softmax [{rows}, {v}]: median rel error wgpu {:.2e}  host sequential {:.2e}", median(e_sm), median(e_sm_host));
+        println!("cross-entropy [{rows}, {v}]: median rel error wgpu {:.2e}  host sequential {:.2e}", median(e_ce), median(e_ce_host));
+
+        // rms_norm over Qwen's hidden width, with a few massive channels.
+        let (rows, h) = (1024usize, 896usize);
+        let mut x: Vec<f32> = (0..rows * h).map(|_| rng.normal() as f32).collect();
+        for r in 0..rows { x[r * h + 3] *= 300.0; }
+        let w: Vec<f32> = (0..h).map(|_| (1.0 + 0.1 * rng.normal()) as f32).collect();
+        let got = read(&b.run(&Prim::RmsNorm { eps: 1e-6 }, &[&f32s(&x, &[rows as i32, h as i32]), &f32s(&w, &[h as i32])]).unwrap());
+        let (mut e_rms, mut e_rms_host) = (vec![], vec![]);
+        for r in 0..rows {
+            let row = &x[r * h..(r + 1) * h];
+            let ms64: f64 = row.iter().map(|&a| (a as f64) * (a as f64)).sum::<f64>() / h as f64;
+            let ms32 = row.iter().fold(0f32, |s, &a| s + a * a) / h as f32;
+            for j in (0..h).step_by(13) {
+                let exact = row[j] as f64 / (ms64 + 1e-6).sqrt() * w[j] as f64;
+                e_rms.push(rel(got[r * h + j], exact));
+                e_rms_host.push(rel(row[j] / (ms32 + 1e-6).sqrt() * w[j], exact));
+            }
+        }
+        println!("rms_norm [{rows}, {h}]: median rel error wgpu {:.2e}  host sequential {:.2e}", median(e_rms), median(e_rms_host));
+
+        // a sum over the leading axis: a gradient summed over 2048 tokens.
+        let (t, c) = (2048usize, 896usize);
+        let g: Vec<f32> = (0..t * c).map(|_| rng.normal() as f32).collect();
+        let got = read(&b.run(&Prim::Sum { axes: Some(vec![0]), keepdims: false }, &[&f32s(&g, &[t as i32, c as i32])]).unwrap());
+        let (mut e_sum, mut e_sum_host) = (vec![], vec![]);
+        for j in 0..c {
+            let exact: f64 = (0..t).map(|i| g[i * c + j] as f64).sum();
+            let seq = (0..t).fold(0f32, |s, i| s + g[i * c + j]);
+            e_sum.push(rel(got[j], exact));
+            e_sum_host.push(rel(seq, exact));
+        }
+        println!("sum over 2048 leading rows, 896 columns: median rel error wgpu {:.2e}  host sequential {:.2e}", median(e_sum), median(e_sum_host));
     }
 
     #[test]

@@ -1439,3 +1439,39 @@ Qwen2.5-0.5B f32 LoRA(rows 8 × seq 128、1 step の active の peak 5.756 GiB)�
 | --- | --- | --- |
 | 1.30 / 1.15 / 1.08 倍 | 通る | 通る(13.4〜13.6 s、差なし) |
 | 1.03 倍 | 拒否(active 4.95 GB、待ち 1.42 GB) | 通る(13.6 s) |
+
+### 2026-12-06 exp を prelude に
+
+rpeft-torobi の parity の後、実 batch の LoRA 勾配が f64 から PyTorch f32(CPU)の中央値で約 2 倍
+離れていた(上の節)。和の順が原因かを kernel ごとに f64 と比べた(`precision_probe`、ignored):
+
+| | wgpu | host で順に足した f32 |
+| --- | --- | --- |
+| softmax(8 × 151936) | 3.2e-7 | 2.1e-4 |
+| cross-entropy(同) | 3.4e-8 | 1.5e-5 |
+| rms_norm(1024 × 896) | 4.5e-8 | 2.6e-7 |
+| 先頭軸の和(2048 × 896) | 2.5e-7 | 6.8e-7 |
+
+reduce・softmax・cross-entropy・rms_norm はもう二段(スレッドごとの部分和と workgroup の木)で、
+和は host より正確。悪かったのはドライバの exp だった(ulp、RADV):
+
+| | median | p99 | max |
+| --- | --- | --- | --- |
+| exp [-30, 0]、ドライバ | 2.91 | 20.6 | 28.2 |
+| exp [0, 80]、ドライバ | 7.62 | 46.9 | 61.8 |
+| exp、`exp_f32` | 0.31 | 0.98 | 1.24 |
+| log / sqrt / inverseSqrt、ドライバ | ≤ 0.62 | ≤ 1.67 | ≤ 1.84 |
+
+ドライバは exp2(x · log2 e) で、その積の丸めが |x| に比例する。`exp_f32` は n = round(x / ln 2)
+を ln 2 の二分割(Cody–Waite)で正確に引き、|r| ≤ ln 2 / 2 で Cephes の expf の多項式。NaN、
+±inf、オーバーフロー、アンダーフローは分けて扱う(`exp_is_within_two_ulp_and_keeps_its_edges`、
+lavapipe でも同じ)。softmax、logsumexp、cross-entropy(前後)、sigmoid、gelu_tanh、erfc、tanh が
+これを呼ぶ。sigmoid は max 16.2 → 3.0 ulp。
+
+効果: 実 batch(上の節の 4 行、seq 96)の loss は f64 との差 9.4e-7 → 2.5e-7。**勾配は変わらない**
+(max|Δ| / max|g| の中央値 7.1e-6 → 6.7e-6、最悪 1.01e-3 のまま、PyTorch f32 の 2.2 倍のまま)。
+勾配の差は exp でも和でもなかった。step の時間は変わらない(rows 8 × seq 128、同じ GPU 状態で
+A/B、Qwen f32 LoRA 10 step 24.0 s、ModernBERT 11.3〜11.6 s)。
+
+残る 2 倍が何かは、op ごとに中間値を f64 と比べないと分からない。PyTorch f32 自身も f64 から
+最悪 4.4e-4 離れており、同じ f32 の幅の中での違い。

@@ -62,17 +62,17 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::Relu => same_dtype(gpu, x(0)?, &["max(a, 0.0)", "max(a, 0)", "a"])?,
         Prim::Sqrt => float_fn(gpu, x(0)?, "sqrt(a)")?,
         Prim::Rsqrt => float_fn(gpu, x(0)?, "inverseSqrt(a)")?,
-        Prim::Exp => float_fn(gpu, x(0)?, "exp(a)")?,
+        Prim::Exp => float_fn(gpu, x(0)?, "exp_f32(a)")?,
         Prim::Log => float_fn(gpu, x(0)?, "log(a)")?,
         Prim::Cos => float_fn(gpu, x(0)?, "cos_f32(a)")?,
         Prim::Sin => float_fn(gpu, x(0)?, "sin_f32(a)")?,
         Prim::Erf => float_fn(gpu, x(0)?, "erf_f32(a)")?,
         Prim::Tanh => float_fn(gpu, x(0)?, "tanh_f32(a)")?,
-        Prim::Sigmoid => float_fn(gpu, x(0)?, "1.0 / (1.0 + exp(-a))")?,
+        Prim::Sigmoid => float_fn(gpu, x(0)?, "1.0 / (1.0 + exp_f32(-a))")?,
         // The exact form, through erf (docs/plan.md 9.2).
         Prim::Gelu => float_fn(gpu, x(0)?, "gelu_f32(a)")?,
         Prim::GeluTanh => {
-            float_fn(gpu, x(0)?, "a / (1.0 + exp(-1.5957691216057308 * (a + 0.044715 * a * a * a)))")?
+            float_fn(gpu, x(0)?, "a / (1.0 + exp_f32(-1.5957691216057308 * (a + 0.044715 * a * a * a)))")?
         }
         Prim::StopGradient => x(0)?.clone(),
         Prim::Gt => compare(gpu, "u32(a > b)", x(0)?, x(1)?)?,
