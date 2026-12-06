@@ -1496,8 +1496,13 @@ fn line_scales(
 
 /// Whether a GEMM of this size runs on the 128 × 128 register-tiled kernel
 /// rather than the 64 × 64 one: when it fills enough tiles to occupy the
-/// device, since a large tile on a small problem leaves most of the GPU
-/// idle. `TOROBI_WGPU_GEMM=tiled|basic` forces one (for measuring).
+/// device, or when neither side of C is smaller than the small kernel's
+/// tile. Measured on RADV (docs/wgpu.md, 2026-12-06), the tiled kernel is
+/// about twice as fast even at three tiles (384 × 896 × 128) and at a
+/// long K over few tiles (384 × 151936 × 896, the gradient through a tied
+/// head: 190 → 95 ms); the 64 × 64 one wins only where a side is a few
+/// rows (32, or a LoRA rank of 8), by tenths of a millisecond.
+/// `TOROBI_WGPU_GEMM=tiled|basic` forces one (for measuring).
 fn gemm_tiles(m: i32, n: i32, batch: usize) -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     match FORCED.get_or_init(|| match std::env::var("TOROBI_WGPU_GEMM").ok().as_deref() {
@@ -1506,7 +1511,10 @@ fn gemm_tiles(m: i32, n: i32, batch: usize) -> bool {
         _ => None,
     }) {
         Some(forced) => *forced,
-        None => (m as usize).div_ceil(128) * (n as usize).div_ceil(128) * batch >= 24,
+        None => {
+            (m >= 64 && n >= 64)
+                || (m as usize).div_ceil(128) * (n as usize).div_ceil(128) * batch >= 24
+        }
     }
 }
 

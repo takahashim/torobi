@@ -898,6 +898,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
             Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb);
         }}
         workgroupBarrier();
+        // A slab's products are summed apart and then added to `acc`, as
+        // in `matmul_tiled`: one chain over all of K grows its rounding
+        // with K, which for a gradient through the vocabulary is 151936.
+        var p: array<f32, 16>;
+        for (var i = 0u; i < 16u; i = i + 1u) {{ p[i] = 0.0; }}
         for (var kk = 0u; kk < 16u; kk = kk + 1u) {{
             var av: array<f32, 4>;
             var bv: array<f32, 4>;
@@ -907,10 +912,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
             }}
             for (var i = 0u; i < 4u; i = i + 1u) {{
                 for (var j = 0u; j < 4u; j = j + 1u) {{
-                    acc[i * 4u + j] = fma(av[i], bv[j], acc[i * 4u + j]);
+                    p[i * 4u + j] = fma(av[i], bv[j], p[i * 4u + j]);
                 }}
             }}
         }}
+        for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = acc[i] + p[i]; }}
         workgroupBarrier();
     }}
     let c_off = bi * M * N;
