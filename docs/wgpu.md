@@ -1560,8 +1560,12 @@ lavapipe でも)。
 になった。10 step は、最初の状態から Qwen 4 × 96 が 13.21 → 9.28 s、8 × 128 が 24.03 → 23.37 s、
 ModernBERT は変わらない。
 
-調べ方の道具(Qwen2 の graph に tag を挟む Ruby と、同じ点に hook を掛ける PyTorch)は
-commit していない。
+調べ方の道具は、後で tools/ に入れた(2026-12-07): `tools/op_parity.rb` が Llama 系の LoRA の
+1 step で各 op の値と勾配を書き出し、`tools/op_parity_torch.py` が同じ点を PyTorch の f64 と f32
+で測って表にする(使い方は両ファイルの冒頭)。tag は Hugging Face のモジュールのパス
+(`model.layers.3.mlp.down_proj`、入力は `:in`)で、description を書き写さず、そのサブクラスが
+`linear`・`rms_norm`・`layer`・`head` の戻り値に付ける。そのため attention の後の residual(上の
+表の `mid`)は測らない: 二か所から読まれる値で、片方の中で付けた tag には片方の勾配しか来ない。
 
 seq 512 の合成 batch で GEMM の二段が効いたのも、短い batch で効かなかったのも同じ理由で、
 長い batch は M が大きく tiled kernel に乗り、短い batch は 64 × 64 の kernel に落ちていた。
