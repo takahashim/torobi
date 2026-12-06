@@ -165,6 +165,85 @@ fn exp_f32(x: f32) -> f32 {
         + 4.1665795894e-2) * r + 1.6666665459e-1) * r + 5.0000001201e-1) * r * r + r + 1.0;
     return ldexp(p, i32(n));
 }
+// log(1 + x) where x may be small: log1p(x) = 2 atanh(x / (2 + x)), the
+// odd series through y^9 when |x| < 1/16 (|y| < 1/32, the next term is
+// below 1e-14 of y); the driver's log is held only to 2^-21 absolute near
+// 1, which is all of a small x.
+fn log1p_f32(x: f32) -> f32 {
+    if (abs(x) >= 0.0625) { return log(1.0 + x); }
+    let y = x / (2.0 + x);
+    let y2 = y * y;
+    return 2.0 * y * (1.0 + y2 * (0.33333333 + y2 * (0.2 + y2 * (0.14285714 + y2 * 0.11111111))));
+}
+// a + b and its rounding error (Knuth's TwoSum), for sums that carry
+// what they round away. `oz` is 0, but not to the compiler: without the
+// xor, Mesa takes `s - a` for `b` and folds the error to 0.
+fn two_sum(a: f32, b: f32, oz: u32) -> vec2<f32> {
+    let s = bitcast<f32>(bitcast<u32>(a + b) ^ oz);
+    // An infinite or NaN sum has no rounding error to carry (and the
+    // formula's inf - inf would make one NaN).
+    if (!(abs(s) <= 3.4028235e38)) { return vec2<f32>(s, 0.0); }
+    let bb = s - a;
+    return vec2<f32>(s, (a - (s - bb)) + (b - bb));
+}
+// The running sum (hi, lo) with x added, and x * x's own rounding when
+// `sq`: what a norm's sum of squares carries.
+fn acc_add(acc: vec2<f32>, x: f32, oz: u32) -> vec2<f32> {
+    let t = two_sum(acc.x, x, oz);
+    return finite_acc(t.x, acc.y + t.y);
+}
+fn finite_acc(hi: f32, lo: f32) -> vec2<f32> {
+    if (!(abs(hi) <= 3.4028235e38)) { return vec2<f32>(hi, 0.0); }
+    return vec2<f32>(hi, lo);
+}
+fn acc_add_sq(acc: vec2<f32>, x: f32, oz: u32) -> vec2<f32> {
+    let p = x * x;
+    let t = two_sum(acc.x, p, oz);
+    return finite_acc(t.x, acc.y + t.y + fma(x, x, -p));
+}
+// The same for (x + x_lo)^2, x_lo what x - mean rounded away: on a massive
+// channel that rounding is a part in 1e7 of the variance.
+fn acc_add_sq_lo(acc: vec2<f32>, x: f32, x_lo: f32, oz: u32) -> vec2<f32> {
+    let p = x * x;
+    let t = two_sum(acc.x, p, oz);
+    return finite_acc(t.x, acc.y + t.y + fma(x, x, -p) + 2.0 * x * x_lo);
+}
+// a / b to about half an ulp. The driver's is a * (1 / b), an ulp or more
+// off, and a norm's mean puts that on every value of its row; one step on
+// the exact remainder fma(-q, b, a) mends it.
+fn div_f32(a: f32, b: f32) -> f32 {
+    let q = a / b;
+    let rb = 1.0 / b;
+    if (!(abs(a) < 1.0e38) || !(abs(b) < 1.0e38) || !(abs(q) < 1.0e38) || !(abs(rb) < 1.0e38) || b == 0.0) {
+        return q;
+    }
+    return fma(fma(-q, b, a), rb, q);
+}
+// 1 / sqrt(a) to about half an ulp: one Newton step on the residual
+// 1 - a y^2, with y^2 taken as its rounded value and its error.
+fn rsqrt_f32(a: f32) -> f32 {
+    let y = inverseSqrt(a);
+    let y2 = y * y;
+    if (!(a > 0.0) || !(y2 < 1.0e38) || !(y > 0.0)) { return y; }
+    let e = fma(-a, y2, 1.0) - a * fma(y, y, -y2);
+    return fma(0.5 * y, e, y);
+}
+// A norm's scale 1 / sqrt(q / n + eps) from the sum q = hi + lo, rounded
+// once: the mean and the eps are carried as hi + lo into the Newton step,
+// whose residual takes all of them. Rounded at each step instead (the
+// division, the add, the root) it is off by up to an ulp.
+fn norm_scale(q: vec2<f32>, n: f32, eps: f32, oz: u32) -> f32 {
+    let m = q.x / n;
+    let m_lo = (fma(-m, n, q.x) + q.y) / n;
+    let t = two_sum(m, eps, oz);
+    let a = t.x;
+    let a_lo = t.y + m_lo;
+    let y = inverseSqrt(a);
+    let y2 = y * y;
+    if (!(a > 0.0) || !(y2 < 1.0e38) || !(y > 0.0)) { return y; }
+    let e = fma(-a, y2, 1.0) - a * fma(y, y, -y2) - a_lo * y2;
+    return fma(0.5 * y, e, y);
+}
 // Abramowitz and Stegun 7.1.26: |error| < 1.5e-7 over the line.
 // erfc to a relative 1.2e-7 everywhere (Numerical Recipes' erfcc, a
 // Chebyshev fit): what gelu's negative side reads, where 1 + erf would
@@ -439,6 +518,7 @@ pub fn elementwise(e: &Elementwise) -> Result<String> {
 /// scratch; each leaves it free for the next.
 fn block_ops(ct: Ct) -> String {
     let t = ct.name();
+    let sum2 = if ct == Ct::F32 { BLOCK_SUM2 } else { "" };
     format!(
         "var<workgroup> sh: array<{t}, 256>;
 fn block_sum(v: {t}, li: u32) -> {t} {{
@@ -474,9 +554,32 @@ fn block_min(v: {t}, li: u32) -> {t} {{
     workgroupBarrier();
     return total;
 }}
-"
+{sum2}"
     )
 }
+
+/// A workgroup's sum of `(hi, lo)` pairs, each step of the tree a TwoSum:
+/// on a row one large value dominates (a softmax's maximum, a massive
+/// channel's square), the tree's eight roundings are otherwise each an ulp
+/// of it. Needs `block_ops(Ct::F32)`'s `sh`.
+const BLOCK_SUM2: &str = "var<workgroup> sh_lo: array<f32, 256>;
+fn block_sum2(v: vec2<f32>, li: u32, oz: u32) -> vec2<f32> {
+    sh[li] = v.x;
+    sh_lo[li] = v.y;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (li < s) {
+            let t = two_sum(sh[li], sh[li + s], oz);
+            sh[li] = t.x;
+            sh_lo[li] = select(sh_lo[li] + sh_lo[li + s] + t.y, 0.0, !(abs(t.x) <= 3.4028235e38));
+        }
+        workgroupBarrier();
+    }
+    let total = vec2<f32>(sh[0], sh_lo[0]);
+    workgroupBarrier();
+    return total;
+}
+";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Reduce {
@@ -484,6 +587,13 @@ pub enum Reduce {
     Max,
     Min,
     Mean,
+}
+
+/// Whether a reduction sums in f32 with its roundings carried
+/// (`acc_add`, `block_sum2`): a gradient's norm is a sum of squares of
+/// every size, which a plain running sum rounds to the largest it holds.
+fn carried(kind: Reduce, ct: Ct) -> bool {
+    ct == Ct::F32 && matches!(kind, Reduce::Sum | Reduce::Mean)
 }
 
 /// `out[row] = reduce(in0[row, 0..r])`; `meta = [rows, r, total]`. The
@@ -496,7 +606,7 @@ pub fn reduce(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     }
     let (init, block, finish) = match (kind, ct) {
         (Reduce::Sum, _) => (ct.zero().to_string(), "block_sum", "v"),
-        (Reduce::Mean, _) => (ct.zero().to_string(), "block_sum", "v / f32(mt[2])"),
+        (Reduce::Mean, _) => (ct.zero().to_string(), "block_sum", "div_f32(v, f32(mt[2]))"),
         (Reduce::Max, Ct::F32) => ("bitcast<f32>(0xff800000u)".to_string(), "block_max", "v"),
         (Reduce::Max, Ct::I32) => ("bitcast<i32>(0x80000000u)".to_string(), "block_max", "v"),
         (Reduce::Max, Ct::U32) => ("0u".to_string(), "block_max", "v"),
@@ -510,18 +620,24 @@ pub fn reduce(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
         Reduce::Min => "min(acc, x)",
     };
     let t = ct.name();
+    let carried = carried(kind, ct);
+    let (acc, step, total) = if carried {
+        ("let oz = r >> 31u;\n    var acc = vec2<f32>(0.0);".to_string(), "acc_add(acc, x, oz)", "dot(block_sum2(acc, li, oz), vec2<f32>(1.0))".to_string())
+    } else {
+        (format!("var acc: {t} = {init};"), combine, format!("{block}(acc, li)"))
+    };
     let body = format!(
         "{}{MAIN}    let row = {GROUP};
     let rows = mt[0];
     let r = mt[1];
     if (row >= rows) {{ return; }}
     let base = row * r;
-    var acc: {t} = {init};
+    {acc}
     for (var j = li; j < r; j = j + 256u) {{
         let x = load_a(base + j);
-        acc = {combine};
+        acc = {step};
     }}
-    let v = {block}(acc, li);
+    let v = {total};
     if (li == 0u) {{ out[row] = encode({finish}); }}
 }}
 ",
@@ -546,7 +662,7 @@ pub fn reduce_columns(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     }
     let (init, finish) = match (kind, ct) {
         (Reduce::Sum, _) => (ct.zero().to_string(), "acc"),
-        (Reduce::Mean, _) => (ct.zero().to_string(), "acc / f32(mt[3])"),
+        (Reduce::Mean, _) => (ct.zero().to_string(), "div_f32(acc, f32(mt[3]))"),
         (Reduce::Max, Ct::F32) => ("bitcast<f32>(0xff800000u)".to_string(), "acc"),
         (Reduce::Max, Ct::I32) => ("bitcast<i32>(0x80000000u)".to_string(), "acc"),
         (Reduce::Max, Ct::U32) => ("0u".to_string(), "acc"),
@@ -560,6 +676,12 @@ pub fn reduce_columns(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
         Reduce::Min => "min(acc, x)",
     };
     let t = ct.name();
+    let (acc, step, finish) = if carried(kind, ct) {
+        let finish = if kind == Reduce::Mean { "div_f32(acc.x + acc.y, f32(mt[3]))" } else { "acc.x + acc.y" };
+        ("let oz = r >> 31u;\n    var acc = vec2<f32>(0.0);".to_string(), "acc_add(acc, x, oz)", finish)
+    } else {
+        (format!("var acc: {t} = {init};"), combine, finish)
+    };
     let body = format!(
         "{MAIN}    let cols = mt[0];
     let r = mt[1];
@@ -573,10 +695,10 @@ pub fn reduce_columns(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     let per = (r + chunks - 1u) / chunks;
     let first = chunk * per;
     let last = min(first + per, r);
-    var acc: {t} = {init};
+    {acc}
     for (var i = first; i < last; i = i + 1u) {{
         let x = load_a(i * cols + c);
-        acc = {combine};
+        acc = {step};
     }}
     out[chunk * cols + c] = encode({finish});
 }}
@@ -610,6 +732,11 @@ pub fn reduce_long(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
         Reduce::Min => "min(acc, x)",
     };
     let t = ct.name();
+    let (acc, step, total) = if carried(kind, ct) {
+        ("let oz = r >> 31u;\n    var acc = vec2<f32>(0.0);".to_string(), "acc_add(acc, x, oz)", "dot(block_sum2(acc, li, oz), vec2<f32>(1.0))".to_string())
+    } else {
+        (format!("var acc: {t} = {init};"), combine, format!("{block}(acc, li)"))
+    };
     let body = format!(
         "{}{MAIN}    let g = {GROUP};
     let rows = mt[0];
@@ -619,12 +746,12 @@ pub fn reduce_long(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     let part = g % parts;
     if (row >= rows) {{ return; }}
     let base = row * r;
-    var acc: {t} = {init};
+    {acc}
     for (var j = part * 256u + li; j < r; j = j + parts * 256u) {{
         let x = load_a(base + j);
-        acc = {combine};
+        acc = {step};
     }}
-    let v = {block}(acc, li);
+    let v = {total};
     if (li == 0u) {{ out[g] = encode(v); }}
 }}
 ",
@@ -674,6 +801,29 @@ pub fn reduce_by_thread(kind: Reduce, dtype: Dtype, ct: Ct) -> Result<String> {
     program(&[("load_a", dtype, ct)], Some((ct.dtype(), ct)), &body)
 }
 
+/// The sum of `exp(x - m)` over a row, after `m = block_max(..)`: the
+/// terms at the maximum are exactly 1 and only counted, into `c`, and the
+/// rest are summed apart, into `s`, so that `z = c + s` rounds once. Summed
+/// together, a 1 in one thread's running sum rounds each small term to the
+/// ulp of 1, and a confident row's `p - 1` (its gradient at the target,
+/// or its loss `log z`) is made of nothing else.
+/// The rest is summed with its rounding carried (`acc_add`, `block_sum2`):
+/// plainly summed, a thread that holds one large term drops the half-ulp
+/// of each tiny one after it, a biased scale error of about 10 ulp on
+/// every probability of the row.
+const EXP_SUM: &str = "    var c = 0.0;
+    var acc = vec2<f32>(0.0);
+    let oz = r >> 31u;
+    for (var j = li; j < r; j = j + 256u) {
+        let d = load_a(base + j) - m;
+        if (d == 0.0) { c = c + 1.0; } else { acc = acc_add(acc, exp_f32(d), oz); }
+    }
+    c = block_sum(c, li);
+    let s2 = block_sum2(acc, li, oz);
+    let s = s2.x + s2.y;
+    let z = c + s;
+";
+
 /// Softmax over each row, in f32; `meta = [rows, r]`.
 pub fn softmax(dtype: Dtype) -> Result<String> {
     let body = format!(
@@ -685,10 +835,7 @@ pub fn softmax(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp_f32(load_a(base + j) - m) / s); }}
+{EXP_SUM}    for (var j = li; j < r; j = j + 256u) {{ out[base + j] = bitcast<u32>(exp_f32(load_a(base + j) - m) / z); }}
 }}
 ",
         block_ops(Ct::F32)
@@ -707,10 +854,7 @@ pub fn logsumexp(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    if (li == 0u) {{ out[row] = bitcast<u32>(log(s) + m); }}
+{EXP_SUM}    if (li == 0u) {{ out[row] = bitcast<u32>(m + log1p_f32((c - 1.0) + s)); }}
 }}
 ",
         block_ops(Ct::F32)
@@ -730,13 +874,10 @@ pub fn cross_entropy(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    if (li == 0u) {{
+{EXP_SUM}    if (li == 0u) {{
         var t = load_b(row);
         if (t < 0) {{ t = t + i32(r); }}
-        out[row] = bitcast<u32>(log(s) + m - load_a(base + u32(t)));
+        out[row] = bitcast<u32>((m - load_a(base + u32(t))) + log1p_f32((c - 1.0) + s));
     }}
 }}
 ",
@@ -752,7 +893,7 @@ pub fn cross_entropy(dtype: Dtype) -> Result<String> {
     )
 }
 
-/// `out[row, j] = g[row] · (exp(x[row, j] − m) / s − [j == target])`, the
+/// `out[row, j] = g[row] · (exp(x[row, j] − m) / z − [j == target])`, the
 /// softmax and the one-hot of `cross_entropy`'s gradient in one pass;
 /// `meta = [rows, r]`, a workgroup a row.
 pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
@@ -765,15 +906,15 @@ pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
     var m = bitcast<f32>(0xff800000u);
     for (var j = li; j < r; j = j + 256u) {{ m = max(m, load_a(base + j)); }}
     m = block_max(m, li);
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + exp_f32(load_a(base + j) - m); }}
-    s = block_sum(s, li);
-    var t = load_b(row);
+{EXP_SUM}    var t = load_b(row);
     if (t < 0) {{ t = t + i32(r); }}
     let gr = load_c(row);
     for (var j = li; j < r; j = j + 256u) {{
-        var p = exp_f32(load_a(base + j) - m) / s;
-        if (j == u32(t)) {{ p = p - 1.0; }}
+        let e = exp_f32(load_a(base + j) - m);
+        var p = e / z;
+        // p - 1 by itself cancels when the target is near certain; e - c is
+        // exact there, and what is left is the small sum, unrounded by 1.
+        if (j == u32(t)) {{ p = ((e - c) - s) / z; }}
         out[base + j] = encode(gr * p);
     }}
 }}
@@ -795,6 +936,13 @@ pub fn cross_entropy_backward(dtype: Dtype) -> Result<String> {
 /// `bias`; `meta = [rows, r, eps, w_row, b_row]` where `w_row` and `b_row`
 /// are what a row advances the gain and bias by (0 for one row shared by
 /// all, `r` for a gain of x's own shape); f32 out.
+///
+/// Both norms sum with their roundings carried and take the mean and
+/// `1 / sqrt` to about half an ulp (`block_sum2`, `div_f32`, `rsqrt_f32`):
+/// the scale is one number for the whole row, so its error is every
+/// value's, and on Qwen's first token, whose one channel near 1000 makes
+/// the sum of squares, the driver's division and `inverseSqrt` put 1.5
+/// ulp on it, which the MLP of layer 3 carried into the residual stream.
 pub fn layer_norm(x: Dtype, w: Dtype, bias: Option<Dtype>) -> Result<String> {
     let shift = if bias.is_some() {
         " + load_c(mt[4] * row + j)"
@@ -808,15 +956,19 @@ pub fn layer_norm(x: Dtype, w: Dtype, bias: Option<Dtype>) -> Result<String> {
     let eps = bitcast<f32>(mt[2]);
     if (row >= rows) {{ return; }}
     let base = row * r;
-    var s = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ s = s + load_a(base + j); }}
-    let mean = block_sum(s, li) / f32(r);
-    var q = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ let d = load_a(base + j) - mean; q = q + d * d; }}
-    let variance = block_sum(q, li) / f32(r);
-    let denominator = sqrt(variance + eps);
+    let oz = r >> 31u;
+    var s = vec2<f32>(0.0);
+    for (var j = li; j < r; j = j + 256u) {{ s = acc_add(s, load_a(base + j), oz); }}
+    let s2 = block_sum2(s, li, oz);
+    let mean = div_f32(s2.x + s2.y, f32(r));
+    var q = vec2<f32>(0.0);
     for (var j = li; j < r; j = j + 256u) {{
-        out[base + j] = bitcast<u32>((load_a(base + j) - mean) / denominator * load_b(mt[3] * row + j){shift});
+        let d = two_sum(load_a(base + j), -mean, oz);
+        q = acc_add_sq_lo(q, d.x, d.y, oz);
+    }}
+    let scale = norm_scale(block_sum2(q, li, oz), f32(r), eps, oz);
+    for (var j = li; j < r; j = j + 256u) {{
+        out[base + j] = bitcast<u32>((load_a(base + j) - mean) * scale * load_b(mt[3] * row + j){shift});
     }}
 }}
 ",
@@ -839,9 +991,10 @@ pub fn rms_norm(x: Dtype, w: Dtype) -> Result<String> {
     let eps = bitcast<f32>(mt[2]);
     if (row >= rows) {{ return; }}
     let base = row * r;
-    var q = 0.0;
-    for (var j = li; j < r; j = j + 256u) {{ let x = load_a(base + j); q = q + x * x; }}
-    let scale = inverseSqrt(block_sum(q, li) / f32(r) + eps);
+    let oz = r >> 31u;
+    var q = vec2<f32>(0.0);
+    for (var j = li; j < r; j = j + 256u) {{ q = acc_add_sq(q, load_a(base + j), oz); }}
+    let scale = norm_scale(block_sum2(q, li, oz), f32(r), eps, oz);
     for (var j = li; j < r; j = j + 256u) {{
         out[base + j] = bitcast<u32>(load_a(base + j) * scale * load_b(mt[3] * row + j));
     }}
@@ -898,6 +1051,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
             Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb);
         }}
         workgroupBarrier();
+        // A slab's products are summed apart and then added to `acc`, as
+        // in `matmul_tiled`: one chain over all of K grows its rounding
+        // with K, which for a gradient through the vocabulary is 151936.
+        var p: array<f32, 16>;
+        for (var i = 0u; i < 16u; i = i + 1u) {{ p[i] = 0.0; }}
         for (var kk = 0u; kk < 16u; kk = kk + 1u) {{
             var av: array<f32, 4>;
             var bv: array<f32, 4>;
@@ -907,10 +1065,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
             }}
             for (var i = 0u; i < 4u; i = i + 1u) {{
                 for (var j = 0u; j < 4u; j = j + 1u) {{
-                    acc[i * 4u + j] = fma(av[i], bv[j], acc[i * 4u + j]);
+                    p[i * 4u + j] = fma(av[i], bv[j], p[i * 4u + j]);
                 }}
             }}
         }}
+        for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = acc[i] + p[i]; }}
         workgroupBarrier();
     }}
     let c_off = bi * M * N;
@@ -950,14 +1109,14 @@ pub fn matmul_tiled(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // `li` fetches in pass `j`: `e = li + 256 j`, split so that `e`'s fast
     // index runs along the operand's contiguous dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 128u + m] = v;"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 128u + m] = v;"
     } else {
-        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 128u + m] = v;"
+        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 128u + m] = v;"
     };
     let b_load = if tb {
-        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = v;"
+        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = v;"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = v;"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = v;"
     };
     // The unchecked vector loads of an interior tile: 512 vec4s per slab,
     // two per thread (`e4 = li + 256 j`).
@@ -1010,7 +1169,13 @@ var<workgroup> Bs: array<f32, 2048>;
     let N = mt[1];
     let K = mt[2];
     let batch = mt[5];
-    let bi = wg.z;
+    // Split K: `wg.z` is `s · batch + bi`, and part `s` sums k in
+    // [s · chunk, (s + 1) · chunk) into its own C (`chunk` is a multiple
+    // of 16, and is K when there is one part).
+    let chunk = mt[6u + 2u * batch];
+    let bi = wg.z % batch;
+    let kbeg = (wg.z / batch) * chunk;
+    let kend = min(K, kbeg + chunk);
     let m0 = wg.y * 128u;
     let n0 = wg.x * 128u;
     let a_off = mt[6u + bi];
@@ -1019,7 +1184,7 @@ var<workgroup> Bs: array<f32, 2048>;
     let tn = (li % 16u) * 8u;
     // An interior tile of aligned operands takes the vector loads.
     let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 16u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
-{decl}    for (var kb = 0u; kb < K; kb = kb + 16u) {{
+{decl}    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
         if (full) {{
             for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_load4} }}
             for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {b_load4} }}
@@ -1033,7 +1198,7 @@ var<workgroup> Bs: array<f32, 2048>;
 {inner}        }}
 {slab_end}        workgroupBarrier();
     }}
-    let c_off = bi * M * N;
+    let c_off = wg.z * M * N;
 {store}}}
 "
     );
@@ -1120,21 +1285,23 @@ pub fn line_scales(dtype: Dtype, contiguous: bool) -> Result<String> {
 /// of B is scaled by a power of two from [`line_scales`] as it is staged,
 /// and the result is unscaled: exact, since the scales are powers of two,
 /// and the cost of two small reductions before the GEMM. Inputs:
-/// `[a, b, scales of a's rows, scales of b's columns]`.
+/// `[a, b, scales of a's rows, scales of b's columns]`; `meta` as
+/// [`matmul_tiled`]'s, the chunk of K a part sums last (`split_k`), a
+/// multiple of 32.
 pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // The checked, scalar slab loads, for a tile at an edge (or an operand
     // whose rows are not 4-aligned): element `e = li + 256 j` of the slab,
     // split so `e`'s fast index runs along the operand's contiguous
     // dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
     } else {
-        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < K) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
     };
     let b_load = if tb {
-        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < K) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
     };
     // Rows 4-aligned in the layout each operand has.
     let a_aligned = if ta {
@@ -1192,18 +1359,18 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
         };
         t += "        if (full) {\n";
         t += "            var ra: array<vec4<f32>, 4>;\n            var rb: array<vec4<f32>, 4>;\n";
-        t += "            var kb = 0u;\n";
+        t += "            var kb = kbeg;\n";
         t += &format!("            for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch4} {b_fetch4} }}\n");
         t += "            loop {\n";
         t += &format!("                for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {{ {a_put4} }} {{ {b_put4} }} }}\n");
         t += "                kb = kb + 32u;\n";
-        t += "                let more = kb < K;\n";
+        t += "                let more = kb < kend;\n";
         t += &format!("                if (more) {{ for (var j = 0u; j < 4u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch4} {b_fetch4} }} }}\n");
         t += &mma.replace("            ", "                ");
         t += "                if (!more) { break; }\n";
         t += "            }\n";
         t += "        } else {\n";
-        t += "            for (var kb = 0u; kb < K; kb = kb + 32u) {\n";
+        t += "            for (var kb = kbeg; kb < kend; kb = kb + 32u) {\n";
         t += &format!("                for (var j = 0u; j < 16u; j = j + 1u) {{ let e = li + 256u * j; {a_load} }}\n");
         t += &format!("                for (var j = 0u; j < 16u; j = j + 1u) {{ let e = li + 256u * j; {b_load} }}\n");
         t += &mma.replace("            ", "                ");
@@ -1228,6 +1395,7 @@ var<workgroup> Sa: array<vec4<f32>, 32>;
 var<workgroup> Sb: array<vec4<f32>, 32>;
 var<workgroup> shape: vec4<u32>;
 var<workgroup> offsets: vec4<u32>;
+var<workgroup> range: vec2<u32>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32,
         @builtin(subgroup_id) sg: u32, @builtin(num_subgroups) ns: u32,
@@ -1235,7 +1403,9 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     // The cooperative ops must sit in uniform control flow, and a storage
     // read (or a builtin) is not one to the validator: the loop bounds go
     // through workgroup memory and `workgroupUniformLoad`.
-    let bi = wg.z;
+    // `wg.z` is a part of K and a batch entry (`split_k`): the part's
+    // range of K is `[kbeg, kend)`, and its C goes to its own slice.
+    let bi = wg.z % mt[5];
     let m0 = wg.y * 128u;
     let n0 = wg.x * 128u;
     if (li == 0u) {{
@@ -1245,7 +1415,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         let a_off = mt[6u + bi];
         let b_off = mt[6u + mt[5] + bi];
         // An interior tile of aligned operands takes the vector loads.
-        let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 32u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
+        let chunk = mt[6u + 2u * mt[5]];
+        let kbeg = (wg.z / mt[5]) * chunk;
+        range = vec2<u32>(kbeg, min(K, kbeg + chunk));
+        let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 32u == 0u) && (chunk % 32u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
         shape = vec4<u32>(M, N, K, ns);
         offsets = vec4<u32>(a_off, b_off, u32(full), 0u);
     }}
@@ -1257,7 +1430,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let a_off = o.x;
     let b_off = o.y;
     let full = o.z != 0u;
-    let c_off = bi * M * N;
+    let kr = workgroupUniformLoad(&range);
+    let kbeg = kr.x;
+    let kend = kr.y;
+    let c_off = wg.z * M * N;
     // The tile's row and column scales (`line_scales`): a power of two per
     // line that puts its largest element in [1, 2), so an f16 slab holds a
     // line of 1e-7s as well as one of 1s. Undone in the epilogue. Held as

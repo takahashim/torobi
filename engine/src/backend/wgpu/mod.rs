@@ -1122,6 +1122,208 @@ mod tests {
         }
     }
 
+    /// Division is mended to about half an ulp (wgsl.rs, `div_f32`), and
+    /// what the mending cannot take (infinities, zeros, NaN, a divisor
+    /// whose reciprocal overflows) is the driver's own quotient.
+    #[test]
+    fn division_is_rounded_and_keeps_its_special_values() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let inf = f32::INFINITY;
+        let a = [1.0f32, -3.0, 0.0, 1.0, inf, 1.0, -inf, f32::NAN, 1.0, 1e30, 1.0, 7.0, 0.0];
+        let d = [3.0f32, 7.0, 5.0, 0.0, 2.0, inf, -inf, 1.0, 1e-39, 1e-10, -0.0, 7.0, 0.0];
+        let got = read(&b.run(&Prim::Div, &[&f32s(&a, &[13]), &f32s(&d, &[13])]).unwrap());
+        for i in 0..a.len() {
+            let want = a[i] / d[i];
+            let ok = (want.is_nan() && got[i].is_nan()) || want == got[i] || (want.is_finite() && want != 0.0 && ((got[i] - want) / want).abs() < 1e-6);
+            assert!(ok, "{} / {} gave {} (want {want})", a[i], d[i], got[i]);
+        }
+        // a/b against the correctly rounded quotient, bit for bit on most
+        let mut rng = Lcg(20_261_210);
+        let (x, y) = (rng.f32s(4096, 100.0), rng.f32s(4096, 100.0));
+        let got = read(&b.run(&Prim::Div, &[&f32s(&x, &[4096]), &f32s(&y, &[4096])]).unwrap());
+        // Where `fma` is not fused (lavapipe's is a multiply and an add),
+        // the mending is good to an ulp rather than half of one.
+        let fused = b.0.info.device_type != wgpu::DeviceType::Cpu;
+        let off = (0..4096)
+            .filter(|&i| y[i] != 0.0 && got[i] != ((x[i] as f64) / (y[i] as f64)) as f32)
+            .count();
+        assert!(off < if fused { 41 } else { 820 }, "{off} of 4096 quotients not rounded to nearest");
+    }
+
+    /// A norm's scale is one number for the whole row, so its error is a
+    /// bias on every value (wgsl.rs, `layer_norm`). Rows with one massive
+    /// channel, as Qwen's first token has, against f64: the scale each row
+    /// was given, fitted to the rest of `got` by least squares, within 0.75
+    /// of its ulp: rounded once, that is, where the driver's division and
+    /// `inverseSqrt`, rounded each in turn, left 2.5.
+    #[test]
+    fn a_norm_s_scale_is_right_on_a_row_with_a_massive_channel() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let (rows, h) = (64usize, 896usize);
+        let mut rng = Lcg(20_261_209);
+        let mut x = rng.f32s(rows * h, 2.0);
+        for r in 0..rows {
+            x[r * h + (r * 37) % h] = 300.0 + 20.0 * r as f32;
+        }
+        let w: Vec<f32> = rng.f32s(h, 0.5).iter().map(|v| 1.0 + v).collect();
+        let xv = f32s(&x, &[rows as i32, h as i32]);
+        let wv = f32s(&w, &[h as i32]);
+        let rms = read(&b.run(&Prim::RmsNorm { eps: 1e-6 }, &[&xv, &wv]).unwrap());
+        let ln = read(&b.run(&Prim::LayerNorm { eps: 1e-5 }, &[&xv, &wv]).unwrap());
+        for (what, got) in [("rms_norm", &rms), ("layer_norm", &ln)] {
+            let mut worst = 0f64;
+            for r in 0..rows {
+                let row: Vec<f64> = x[r * h..(r + 1) * h].iter().map(|&v| v as f64).collect();
+                let (shift, eps) = if what == "rms_norm" { (0.0, 1e-6) } else { (row.iter().sum::<f64>() / h as f64, 1e-5f32 as f64) };
+                let var = row.iter().map(|v| (v - shift).powi(2)).sum::<f64>() / h as f64;
+                let scale = 1.0 / (var + eps).sqrt();
+                // got = (1 + bias) e + c w: the scale and, for layer_norm,
+                // the mean's rounding, fitted by least squares over the row
+                // but its massive channel, whose own roundings would lead
+                let (mut see, mut sew, mut sww, mut sge, mut sgw) = (0f64, 0f64, 0f64, 0f64, 0f64);
+                for j in (0..h).filter(|&j| j != (r * 37) % h) {
+                    let e = (row[j] - shift) * scale * w[j] as f64;
+                    let (g, wj) = (got[r * h + j] as f64 - e, w[j] as f64 * scale);
+                    see += e * e;
+                    sew += e * wj;
+                    sww += wj * wj;
+                    sge += g * e;
+                    sgw += g * wj;
+                }
+                let bias = if what == "rms_norm" { sge / see } else { (sge * sww - sgw * sew) / (see * sww - sew * sew) };
+                // in ulps of the f32 scale
+                let ulp = {
+                    let s32 = scale as f32;
+                    (f32::from_bits(s32.to_bits() + 1) - s32) as f64
+                };
+                worst = worst.max(bias.abs() * scale / ulp);
+            }
+            eprintln!("{what}: worst row's scale {worst:.2} ulp");
+            // An unfused `fma` (lavapipe's) leaves the Newton step's
+            // residual rounded, and the scale an ulp and a half off.
+            let bound = if b.0.info.device_type == wgpu::DeviceType::Cpu { 2.0 } else { 0.75 };
+            assert!(worst < bound, "{what}: a row's scale off by {worst:.2} ulp");
+        }
+    }
+
+    /// The rows a trained language model gives, over Qwen's vocabulary,
+    /// against f64 (wgsl.rs, `EXP_SUM`): a near-certain target, whose
+    /// gradient `p - 1` and loss are all in the small terms the 1 at the
+    /// maximum would round away; and a second large term with tiny ones
+    /// behind it, which a thread's plain running sum drops one by one.
+    #[test]
+    fn softmax_and_cross_entropy_keep_what_a_confident_row_is_made_of() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let v = 151_936usize;
+        let mut rng = Lcg(20_261_208);
+        let mut logits = Vec::with_capacity(3 * v);
+        // 0: confident, p(target) about 1 - 1e-4
+        logits.extend(rng.f32s(v, 2.0).iter().map(|x| x - 21.0));
+        // 1: the maximum, a second term at -0.5, the rest e^-18 each
+        logits.extend(rng.f32s(v, 0.5).iter().map(|x| x - 18.0));
+        // 2: a flat row, for the scale of every probability
+        logits.extend(rng.f32s(v, 3.0));
+        let targets = [777i32, 5, 151_000];
+        logits[777] = 0.0;
+        logits[v + 5] = 0.0;
+        logits[v + 100_003] = -0.5;
+        let lv = f32s(&logits, &[3, v as i32]);
+        let tv = i32s(&targets, &[3]);
+        let g = [1.0f32, 1.0, 1.0];
+        let sm = read(&b.run(&Prim::Softmax { axis: -1 }, &[&lv]).unwrap());
+        let ce = read(&b.run(&Prim::CrossEntropy, &[&lv, &tv]).unwrap());
+        let dl = read(&b.run(&Prim::CrossEntropyBackward, &[&lv, &tv, &f32s(&g, &[3])]).unwrap());
+        for r in 0..3 {
+            let row = &logits[r * v..(r + 1) * v];
+            let m = row.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            let z: f64 = row.iter().map(|&x| (x as f64 - m).exp()).sum();
+            let t = targets[r] as usize;
+            let loss = z.ln() + m - row[t] as f64;
+            assert!(((ce[r] as f64 - loss) / loss).abs() < 1e-5, "row {r} loss {} want {loss:e}", ce[r]);
+            let (mut d2, mut g2, mut s2, mut p2) = (0f64, 0f64, 0f64, 0f64);
+            for j in 0..v {
+                let p = (row[j] as f64 - m).exp() / z;
+                let want = p - if j == t { 1.0 } else { 0.0 };
+                d2 += (dl[r * v + j] as f64 - want).powi(2);
+                g2 += want * want;
+                s2 += (sm[r * v + j] as f64 - p).powi(2);
+                p2 += p * p;
+            }
+            let (e_grad, e_soft) = ((d2 / g2).sqrt(), (s2 / p2).sqrt());
+            assert!(e_grad < 3e-7, "row {r}: cross-entropy gradient off by {e_grad:.2e}");
+            assert!(e_soft < 3e-7, "row {r}: softmax off by {e_soft:.2e}");
+            let want_t = (row[t] as f64 - m).exp() / z - 1.0;
+            let e_t = ((dl[r * v + t] as f64 - want_t) / want_t).abs();
+            assert!(e_t < 1e-5, "row {r}: p - 1 at the target off by {e_t:.2e}");
+        }
+    }
+
+    /// A long K is split into parts summed apart (`split_k`): the part
+    /// boundaries, a K that is not a multiple of 16 (the scalar loads) and
+    /// one that is (the vector loads of a full 128 × 128 tile), every
+    /// layout, and a batch that is not folded, so `wg.z` carries both the
+    /// part and the batch entry. Against the host in f64.
+    #[test]
+    fn a_long_k_is_split_and_every_part_lands() {
+        let b = backend();
+        let mut rng = Lcg(20_261_207);
+        for (batch, m, k, n) in [(1usize, 70usize, 20_001usize, 65usize), (1, 128, 12_288, 128), (2, 64, 9_000, 72)] {
+            let a = rng.f32s(batch * m * k, 1.0);
+            let w = rng.f32s(batch * k * n, 1.0);
+            let mut want = vec![0f64; batch * m * n];
+            for bi in 0..batch {
+                for i in 0..m {
+                    for t in 0..k {
+                        let x = a[bi * m * k + i * k + t] as f64;
+                        let row = &w[bi * k * n + t * n..bi * k * n + (t + 1) * n];
+                        for (j, y) in row.iter().enumerate() {
+                            want[bi * m * n + i * n + j] += x * *y as f64;
+                        }
+                    }
+                }
+            }
+            let scale = want.iter().fold(0f64, |s, v| s.max(v.abs()));
+            // The transposed copies, for the T layouts.
+            let mut at = vec![0f32; a.len()];
+            let mut wt = vec![0f32; w.len()];
+            for bi in 0..batch {
+                for i in 0..m {
+                    for t in 0..k {
+                        at[bi * m * k + t * m + i] = a[bi * m * k + i * k + t];
+                    }
+                }
+                for t in 0..k {
+                    for j in 0..n {
+                        wt[bi * k * n + j * k + t] = w[bi * k * n + t * n + j];
+                    }
+                }
+            }
+            let shape = |r: usize, c: usize| -> Vec<i32> {
+                if batch > 1 { vec![batch as i32, r as i32, c as i32] } else { vec![r as i32, c as i32] }
+            };
+            let (a_mk, a_km) = (f32s(&a, &shape(m, k)), f32s(&at, &shape(k, m)));
+            let (w_kn, w_nk) = (f32s(&w, &shape(k, n)), f32s(&wt, &shape(n, k)));
+            for (layout, ta, tb, x, y) in [
+                ("NN", false, false, &a_mk, &w_kn),
+                ("TN", true, false, &a_km, &w_kn),
+                ("NT", false, true, &a_mk, &w_nk),
+                ("TT", true, true, &a_km, &w_nk),
+            ] {
+                let got = b.binary(Prim::Matmul { ta, tb }, x, y).unwrap();
+                assert_eq!(got.shape(), &shape(m, n)[..], "{layout}");
+                for (i, (g, w)) in read(&got).iter().zip(&want).enumerate() {
+                    assert!(
+                        (*g as f64 - w).abs() <= 1e-5 * scale,
+                        "[{batch}×]{m}×{k}×{n} {layout}: element {i}: {g} vs {w} (scale {scale})"
+                    );
+                }
+            }
+        }
+    }
+
     /// A gradient flowing back through a bf16 model is small: the loss is a
     /// mean, so a logit's gradient is 1e-3 / tokens and a deep layer's
     /// smaller still, below f16's normal range (6e-5) and down to its
@@ -1213,8 +1415,9 @@ mod tests {
             .unwrap()
         };
         // Two problems: one with edge tiles and an unaligned K (the checked
-        // loads), one of whole aligned tiles (the vector loads).
-        for (m, k, n) in [(300, 200, 1100), (384, 256, 1152), (1023, 8, 896), (897, 1024, 8), (9, 1024, 896), (39, 8, 39)] {
+        // loads), one of whole aligned tiles (the vector loads). The last
+        // two split K into parts (`split_k`), one with a short last part.
+        for (m, k, n) in [(300, 200, 1100), (384, 256, 1152), (1023, 8, 896), (897, 1024, 8), (9, 1024, 896), (39, 8, 39), (129, 9000, 136), (384, 12288, 256)] {
             let a32 = normal(1, &[m, k]);
             let w32 = normal(2, &[k, n]);
             let want = read(&b.matmul(&a32, &w32).unwrap());
@@ -1407,6 +1610,38 @@ mod precision_probe {
             e.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("{label:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", e[e.len() / 2], e[e.len() * 99 / 100], e[e.len() - 1]);
         }
+        // and a / b, which WGSL allows 2.5 ulp
+        let n = 200_000usize;
+        let xs: Vec<f32> = (0..n).map(|_| (1e-3 + 1e3 * rng.next()) as f32).collect();
+        let ys: Vec<f32> = (0..n).map(|_| (1e-3 + 1e3 * rng.next()) as f32).collect();
+        let got = read(&b.run(&Prim::Div, &[&f32s(&xs, &[n as i32]), &f32s(&ys, &[n as i32])]).unwrap());
+        let mut e: Vec<f64> = (0..n).map(|i| ulps(got[i], xs[i] as f64 / ys[i] as f64)).collect();
+        e.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", "div", e[n / 2], e[n * 99 / 100], e[n - 1]);
+    }
+
+    /// A GEMM over Qwen's vocabulary (K = 151936) against f64, as the
+    /// head's gradient is: run once as it is and once with
+    /// `TOROBI_WGPU_SPLIT_K=0`, and with `TOROBI_WGPU_GEMM=coop` for the
+    /// matrix cores (whose f16 staging is then in the number too).
+    #[test]
+    #[ignore]
+    fn a_long_k_gemm_against_f64() {
+        let b = backend();
+        let mut rng = Lcg(11);
+        let (m, k, n) = (128usize, 151_936usize, 128usize);
+        let a: Vec<f32> = (0..m * k).map(|_| rng.normal() as f32).collect();
+        let w: Vec<f32> = (0..k * n).map(|_| rng.normal() as f32).collect();
+        let got = read(&b.matmul(&f32s(&a, &[m as i32, k as i32]), &f32s(&w, &[k as i32, n as i32])).unwrap());
+        let (mut e2, mut x2) = (0f64, 0f64);
+        for i in 0..m {
+            for j in 0..n {
+                let exact: f64 = (0..k).map(|t| a[i * k + t] as f64 * w[t * n + j] as f64).sum();
+                e2 += (got[i * n + j] as f64 - exact).powi(2);
+                x2 += exact * exact;
+            }
+        }
+        println!("gemm {m} x {k} x {n}: rel L2 error {:.2e}", (e2 / x2).sqrt());
     }
 
     /// The other places a step sums or rounds, against f64: exp (WGSL
