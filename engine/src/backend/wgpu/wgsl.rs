@@ -958,16 +958,27 @@ pub fn matmul_tiled(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     };
     let a_aligned = if ta { "(M % 4u == 0u)" } else { "(K % 4u == 0u)" };
     let b_aligned = if tb { "(K % 4u == 0u)" } else { "(N % 4u == 0u)" };
+    // Two levels of sum: a slab of 16 k accumulates into fresh partials
+    // `p`, which are then added to the totals `c`. One chain over all of K
+    // loses about four times what this does against f64 at K = 896 (the
+    // host's blocked dot products lose as little), and the gradients of a
+    // 24-layer model carry that loss through every GEMM of the chain.
     let mut decl = String::new();
     for i in 0..8 {
         decl += &format!("    var c{i}: array<vec4<f32>, 2>;\n    c{i}[0] = vec4<f32>(0.0); c{i}[1] = vec4<f32>(0.0);\n");
+    }
+    let mut slab_start = String::new();
+    let mut slab_end = String::new();
+    for i in 0..8 {
+        slab_start += &format!("        var p{i}: array<vec4<f32>, 2>;\n        p{i}[0] = vec4<f32>(0.0); p{i}[1] = vec4<f32>(0.0);\n");
+        slab_end += &format!("        c{i}[0] = c{i}[0] + p{i}[0]; c{i}[1] = c{i}[1] + p{i}[1];\n");
     }
     // One k: a column of 8 from A, a row of 8 from B (two vec4), 16 vec4 FMAs.
     let mut inner = String::new();
     inner += "            let b0 = vec4<f32>(Bs[kr + tn], Bs[kr + tn + 1u], Bs[kr + tn + 2u], Bs[kr + tn + 3u]);\n";
     inner += "            let b1 = vec4<f32>(Bs[kr + tn + 4u], Bs[kr + tn + 5u], Bs[kr + tn + 6u], Bs[kr + tn + 7u]);\n";
     for i in 0..8 {
-        inner += &format!("            let a{i} = As[kr + tm + {i}u];\n            c{i}[0] = fma(vec4<f32>(a{i}), b0, c{i}[0]); c{i}[1] = fma(vec4<f32>(a{i}), b1, c{i}[1]);\n");
+        inner += &format!("            let a{i} = As[kr + tm + {i}u];\n            p{i}[0] = fma(vec4<f32>(a{i}), b0, p{i}[0]); p{i}[1] = fma(vec4<f32>(a{i}), b1, p{i}[1]);\n");
     }
     let mut store = String::new();
     for i in 0..8 {
@@ -1002,10 +1013,10 @@ var<workgroup> Bs: array<f32, 2048>;
             for (var j = 0u; j < 8u; j = j + 1u) {{ let e = li + 256u * j; {b_load} }}
         }}
         workgroupBarrier();
-        for (var kk = 0u; kk < 16u; kk = kk + 1u) {{
+{slab_start}        for (var kk = 0u; kk < 16u; kk = kk + 1u) {{
             let kr = kk * 128u;
 {inner}        }}
-        workgroupBarrier();
+{slab_end}        workgroupBarrier();
     }}
     let c_off = bi * M * N;
 {store}}}

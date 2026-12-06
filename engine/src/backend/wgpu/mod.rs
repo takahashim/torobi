@@ -1318,3 +1318,64 @@ mod tests {
         assert!((total - n as f32).abs() / (n as f32) < 1e-6, "{total}");
     }
 }
+
+#[cfg(test)]
+mod precision_probe {
+    //! Not a test of correctness: a measurement of how far the GEMM's f32
+    //! accumulation is from f64, beside two host orders. Run with
+    //! `cargo test --features wgpu precision_probe -- --nocapture --ignored`.
+    use crate::backend::testing::{backend, f32s, read};
+    use crate::backend::Ops;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn normal(&mut self) -> f64 {
+            let (u, v) = (self.next().max(1e-300), self.next());
+            (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+        }
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn gemm_error_against_f64() {
+        let b = backend();
+        for (m, k, n, massive) in [(1024, 896, 896, true), (1024, 896, 896, false), (1024, 4864, 896, true)] {
+            let mut rng = Lcg(7);
+            let mut a: Vec<f32> = (0..m * k).map(|_| rng.normal() as f32).collect();
+            if massive {
+                // Qwen-like rows: a few channels hundreds of times the rest.
+                for row in 0..m {
+                    for c in [3usize, 171, 509] {
+                        a[row * k + c] *= 300.0;
+                    }
+                }
+            }
+            let w: Vec<f32> = (0..k * n).map(|_| (rng.normal() * 0.02) as f32).collect();
+            let got = read(&b.matmul(&f32s(&a, &[m as i32, k as i32]), &f32s(&w, &[k as i32, n as i32])).unwrap());
+            let (mut e_gpu, mut e_seq, mut e_pair) = (vec![], vec![], vec![]);
+            let mut rng2 = Lcg(11);
+            for _ in 0..4000 {
+                let i = (rng2.next() * m as f64) as usize;
+                let j = (rng2.next() * n as f64) as usize;
+                let exact: f64 = (0..k).map(|t| a[i * k + t] as f64 * w[t * n + j] as f64).sum();
+                let seq = (0..k).fold(0f32, |s, t| s + a[i * k + t] * w[t * n + j]);
+                // Pairwise over blocks of 32, as a vectorised host dot would.
+                let pair = (0..k).step_by(32).map(|s0| (s0..(s0 + 32).min(k)).fold(0f32, |s, t| s + a[i * k + t] * w[t * n + j])).fold(0f32, |s, p| s + p);
+                let scale = exact.abs().max(1e-30);
+                e_gpu.push((got[i * n + j] as f64 - exact).abs() / scale);
+                e_seq.push((seq as f64 - exact).abs() / scale);
+                e_pair.push((pair as f64 - exact).abs() / scale);
+            }
+            println!("m={m} k={k} n={n} massive={massive}: median relative error  wgpu {:.2e}  host sequential {:.2e}  host pairwise(32) {:.2e}", median(e_gpu), median(e_seq), median(e_pair));
+        }
+    }
+}
