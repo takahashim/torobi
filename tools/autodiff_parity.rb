@@ -31,7 +31,9 @@
 # --start DIR (restore the run from DIR/checkpoint before anything is
 # evaluated: a dump that drew fresh parameters writes one, and two
 # backends draw different numbers from the same seed, so the second dump
-# starts from the first's rather than from its own luck).
+# starts from the first's rather than from its own luck), --tokens FILE
+# (the rows as a JSON list of token id lists, in place of the synthetic
+# ones: a batch a training run saw, padded on the right to --seq).
 
 require "json"
 require "fileutils"
@@ -55,6 +57,7 @@ def parse(argv)
     when "--optimizer" then options[:optimizer] = argv.shift
     when "--lr" then options[:lr] = Float(argv.shift)
     when "--start" then options[:start] = argv.shift
+    when "--tokens" then options[:tokens] = File.expand_path(argv.shift)
     when "--lora" then options[:lora] = true
     when "--lora-all" then options[:lora] = options[:lora_all] = true
     when "--eps" then options[:eps] = Float(argv.shift)
@@ -95,7 +98,7 @@ def llama(options)
       g.output :loss, g.sum(at * kept) / g.sum(kept)
     end
   )
-  rows = rows(config.vocab_size, seq, options[:rows])
+  rows = options[:tokens] ? JSON.parse(File.read(options[:tokens])) : rows(config.vocab_size, seq, options[:rows])
   batch = Torobi::Models::Llama.batch(config, rows, seq:)
   # Next-token targets, and a mask that keeps the positions that have one.
   ids = batch[:input_ids].to_a.each_slice(seq).to_a

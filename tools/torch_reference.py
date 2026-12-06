@@ -35,6 +35,9 @@ want_params = list(options["params"].keys())
 opts = options["options"]
 steps = int(argv[argv.index("--steps") + 1]) if "--steps" in argv else int(opts["steps"])
 lr = float(argv[argv.index("--lr") + 1]) if "--lr" in argv else float(opts["lr"])
+# `--f64`: the whole model in double precision, an arbiter between two f32 runs
+# (the gradients are still written as f32).
+real = torch.float64 if "--f64" in argv else torch.float32
 rows_n, seq = int(opts["rows"]), int(opts["seq"])
 rank, alpha = 8, 16.0
 targets_on = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"] \
@@ -48,7 +51,7 @@ cfg = json.load(open(os.path.join(model_dir, "config.json")))
 pad = cfg.get("pad_token_id") or cfg.get("eos_token_id", 0)
 vocab = cfg["vocab_size"]
 model = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=torch.float32,
-                                             attn_implementation="eager")
+                                             attn_implementation="eager").to(real)
 model.train(False)  # no dropout anywhere; gradients still flow
 for p in model.parameters():
     p.requires_grad_(False)
@@ -84,8 +87,8 @@ for layer_index, layer in enumerate(model.model.layers):
         a0 = started[f"{prefix}.lora_A.weight"]
         b0 = started[f"{prefix}.lora_B.weight"]
         assert a0.shape == (rank, linear.in_features) and b0.shape == (linear.out_features, rank)
-        a = torch.nn.Parameter(torch.from_numpy(a0))
-        b = torch.nn.Parameter(torch.from_numpy(b0))
+        a = torch.nn.Parameter(torch.from_numpy(a0).to(real))
+        b = torch.nn.Parameter(torch.from_numpy(b0).to(real))
         lora[f"{prefix}.lora_A.weight"] = a
         lora[f"{prefix}.lora_B.weight"] = b
 
@@ -107,24 +110,26 @@ def rows(count):
     return out
 
 
-token_rows = rows(rows_n)
+# `--tokens FILE` in the dump: the rows a training run saw, in place of the synthetic ones.
+token_rows = json.load(open(opts["tokens"])) if opts.get("tokens") else rows(rows_n)
+rows_n = len(token_rows)
 ids = [row + [pad] * (seq - len(row)) for row in token_rows]
 targets = [row[1:] + [row[-1]] for row in ids]
 kept = [[1.0 if i + 1 < len(row) else 0.0 for i in range(seq)] for row in token_rows]
 ids_t = torch.tensor(ids, dtype=torch.long)
 targets_t = torch.tensor(targets, dtype=torch.long)
-kept_t = torch.tensor(kept, dtype=torch.float32)
+kept_t = torch.tensor(kept, dtype=real)
 
 
 def loss_now():
-    logits = model(input_ids=ids_t).logits.float()
+    logits = model(input_ids=ids_t).logits.to(real)
     at = torch.nn.functional.cross_entropy(logits.reshape(-1, vocab), targets_t.reshape(-1),
                                            reduction="none").reshape(rows_n, seq)
     return (at * kept_t).sum() / kept_t.sum()
 
 
 os.makedirs(out_dir, exist_ok=True)
-index = {"engine": {"backend": "torch", "device": f"cpu, torch {torch.__version__}"},
+index = {"engine": {"backend": "torch", "device": f"cpu {str(real)[6:]}, torch {torch.__version__}"},
          "options": opts, "params": {}, "losses": []}
 loss = loss_now()
 index["loss"] = loss.item()

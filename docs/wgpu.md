@@ -1344,3 +1344,79 @@ RADV では 524 runs 全部通る(上)。
 **Phase 6 の出口**: Linux の install の経路に MLX も CUDA も無い。NVIDIA の Vulkan は README に
 「未実測」と書いた。4 bit(QLoRA)の wgpu は Phase 4 で通っている(`qlora_test.rb` は RADV で
 通る。lavapipe では上の 128 MiB)。
+
+### 2026-12-06 rpeft-torobi を Linux の wgpu で動かす
+
+[rpeft-torobi](https://github.com/takahashim/rpeft-torobi)(rpeft の backend 契約 `train_lora` /
+`merge_lora` / `generate` / `detect_device` / `diagnostics` を torobi と opokay で満たす gem)を bear1 で、
+この checkout を path gem にして bundle し、動かした。
+
+**そのままでは 1 件落ちる。** `rake test` 102 runs のうち `TrainerTest#test_through_rpeft_s_own_api`
+が `rpeft-torobi trains on the Apple GPU: device: :cpu is not available`: `detect_device` が Apple
+Silicon 以外では `"cpu"` を返し、Trainer がそれを拒む。torobi 側に足すものは無く、rpeft-torobi に
+Linux を教える patch を書いた(`notes/rpeft-torobi-linux.patch`、7 files、+54 −16。この checkout の
+`notes/` は git の外):
+
+- `detect_device`: `Torobi::Native.build_info["backend"] == "wgpu"` なら `"vulkan"`、`device_name` に
+  `build_info["device"]`(bear1 では `AMD Radeon 780M Graphics (RADV PHOENIX)`)。
+- Trainer: `cuda` / `cpu` の拒否はそのまま、動いた device は `detect_device` のものを返す(`"mps"` の
+  決め書きを外す)。diagnostics に `vulkan` の行、`recommended` も。
+- テストは device を `detect_device` から取る。README に Linux x86_64 + Vulkan を足す。
+
+適用後 102 runs、772 assertions、0 failures、rubocop も通る。rpeft 本体の `RPEFT::DEVICES` は
+`%i(cuda mps cpu)` なので、`device: :auto` は backend の答えをそのまま使って通るが、明示の
+`device: :vulkan` は rpeft が「unknown device」で拒む。`:vulkan` を足す 4 行の patch も書いた
+(`notes/rpeft-vulkan-device.patch`、koic/rpeft 向け)。どちらも提案はまだ。
+
+**parity(`script/parity.rb`)。** Python の PEFT(torch 2.15 CPU、transformers 5.26、peft 0.22)と
+rpeft-torobi(wgpu)で同じ LoRA を学習する: Qwen2.5-0.5B、`ruby_answers.jsonl` 40 例、batch 4、
+lr 2e-4、1 epoch = 10 step、PEFT が引いた初期 adapter から、dropout 無し、同じ順。結果:
+
+- dataset は 40 例とも同じ token と label。学習率は 10 step 同じ。
+- loss は 10 step 全部 |Δ| ≤ 1e-4(rpeft-torobi のログは 4 桁に丸めるので、これが分解能)。
+- adapter 96 行列のうち 95 が閾値 1e-2 の内。`layers.21.self_attn.v_proj.lora_B` が「学習が動かした
+  量の 1.33e-2」で 1 difference、exit 1。中央値 2.8e-4、p90 3.5e-3。
+
+**どちらが正しいか、f64 で。** `parity.py` を float64 にして(同じ初期 adapter から)もう一度走らせ、
+3 つの adapter を比べた(動かした量に対する差のノルム):
+
+| | 中央値 | p90 | 最大 |
+| --- | --- | --- | --- |
+| torch f32 vs f64 | 1.6e-5 | 9.7e-5 | 4.9e-3(layers.0 q_proj lora_B) |
+| torobi(wgpu)vs f64 | 2.8e-4 | 3.0e-3 | 1.33e-2(layers.21 v_proj lora_B) |
+
+torobi は、torch f32 自身の f64 からの距離の 2.7 倍(最悪)、17 倍(中央値)。向きは合っている
+(layers.21 v_proj lora_B の cos 0.99991、ノルム比 0.9997、要素ごとの比の 10/90 分位 0.9991 / 1.0005)。
+閾値 1e-2 は f32 の床(torch 自身で 4.9e-3)の 2 倍の所にある。
+
+**勾配を同じ実 batch で**(`tools/autodiff_parity.rb --tokens`、`tools/torch_reference.py --f64` を
+足した。parity の最初の batch 4 行、26〜40 token、seq 96 に右 pad): loss は torobi が f64 に 9e-7、
+torch f32 は 2.2e-5 ずれる(forward は torobi の方が近い)。勾配の max|Δ| / max|g| は torobi の最悪
+1.0e-3(layers.16 v_proj lora_B)、torch f32 の最悪 4.4e-4(layers.23 v_proj lora_B)。層ごとに見ると
+torobi は torch f32 の 2〜5 倍で、全層・全行列で一様。深い層ほど両方とも増える(v_proj の lora_B は
+条件が悪い)。特定の op が間違っているのではなく、GPU 側の f32 の丸め(exp、inverseSqrt、逐次の
+reduce)が CPU の blocked な実装より 2〜5 倍大きい、という形。
+
+**GEMM の足す順。** tiled kernel は K を 1 本の鎖で足していた。f64 に対する中央値相対誤差を
+Qwen の形で測ると(`precision_probe`、`cargo test --features wgpu --no-default-features
+precision_probe -- --ignored --nocapture`):
+
+| | wgpu | host 逐次 | host 二段(32) |
+| --- | --- | --- | --- |
+| 1024 × 896 × 896、1 本の鎖 | 4.7e-7 | 4.8e-7 | 1.2e-7 |
+| 同、slab(16)ごとの部分和を足す二段 | 1.4e-7 | | |
+| 1024 × 4864 × 896、1 本の鎖 → 二段 | 1.22e-6 → 3.0e-7 | 1.25e-6 | 2.4e-7 |
+
+二段にした(`matmul_tiled`: `p` に slab を溜めて `c` に足す)。効果と費用:
+
+- seq 512 の合成 batch の LoRA 勾配、torch f32 との最悪相対差 1.03e-3 → 3.9e-5(26 倍)。長い列では
+  GEMM の鎖が長い(token 数 = K の backward)ので、ここが効く。
+- 実 batch(seq 96)の adapter 差は 1.33e-2 のまま変わらず(短い列では GEMM 以外の丸めが支配)。
+- GEMM bench 平均 −6 %(大きい形で −9〜12 %)。step(rows 8 × seq 128、同じ GPU 状態で A/B):
+  Qwen f32 LoRA 2.21 → 2.40 s(+8.6 %)、ModernBERT 1.055 → 1.134 s(+7.5 %)。bf16 の行列コアは
+  別 kernel で不変。register が 64 本増える分(2 つの 8×8 を同時に持つ)で、add の数(FMA の 1/16)
+  より重い。単独の commit にしたので、速さを取るなら 1 commit 戻す。
+- 今日の ModernBERT の 1 本の鎖 1.055 s は上の表の 0.80 s と GPU の状態が違う(A/B は同じ状態)。
+
+**残り**: reduce / softmax / cross-entropy の和も同じ手で二段にできる(短い列の 2〜5 倍はそこ)。
+rpeft-torobi の patch と rpeft の `:vulkan` を提案するかは別の判断。
