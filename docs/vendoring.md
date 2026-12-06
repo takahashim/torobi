@@ -182,6 +182,19 @@ because the MLX it is built against is provided as a system package
 
 ## The Linux patch, and how it went
 
+**2026-12-06 - the Linux pin is dropped.** `lib/torobi/mlx_prebuilt.json`
+no longer names a `linux-x86_64` archive: the Linux gem is the engine's
+own wgpu backend on Vulkan (docs/wgpu.md, Phase 6), which redistributes
+no MLX and needs no CUDA. The reasons, in the order they weighed: the
+machine this is developed on is an AMD iGPU that CUDA cannot reach; a
+CUDA MLX needs a card, a driver, cuDNN and OpenBLAS on the user's
+machine and NVIDIA's headers in the gem, where Vulkan needs a driver that
+every distribution ships; and the wgpu backend was held to MLX, to f64
+references and to PyTorch on whole models before the switch. An MLX CUDA
+build is still a source build with `TOROBI_MLX_PREFIX` pointed at a
+prefix you built yourself; nothing below about the patch is withdrawn, it
+is simply no longer on the path an install takes.
+
 **Gone on 2026-09-23**, with `mlx-rs` itself: the engine binds mlx-c
 (below), so there is no crate left to patch, and `[patch.crates-io]` came
 out of the workspace manifest. The exit written here was "a published

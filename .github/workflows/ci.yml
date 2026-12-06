@@ -3,7 +3,8 @@ name: ci
 # What `rake` does on a machine that is not the author's.
 #
 # The whole of it: rubocop, the Ruby tests (which build the extension),
-# the engine's Rust tests, and the engine's closed-form check. Not the
+# the engine's Rust tests, and the engine's closed-form check; on Apple
+# silicon against MLX, on Linux against wgpu over lavapipe. Not the
 # coverage gate, which is a local guard (`rake coverage`, JM-140); not
 # `rake smoke`, which builds the gem a second time and installs it; and
 # not the oracle tasks, which need published checkpoints on disk.
@@ -69,78 +70,21 @@ jobs:
       - run: bundle exec rake
 
   linux:
-    # Linux with CUDA, and no GPU. What this holds is that the engine binds
-    # and links there: bindgen over the Linux prefix, and every binary the
-    # engine has linked against MLX's archives, the CUDA toolkit, cuDNN and
-    # OpenBLAS. A link line is exactly the kind of thing that is right on
-    # the machine it was written on and wrong everywhere else.
-    #
-    # Nothing that reaches a device runs: GitHub's GPU runners are for
-    # organizations, and a CUDA MLX needs a card. Training on one is the
-    # manual session in notes/gpu-session-checklist.md.
-    #
-    # It needs a Linux archive in lib/torobi/mlx_prebuilt.json, and until
-    # one is pinned it fails saying so, rather than skipping: a check that
-    # quietly does not happen reads as a pass.
+    # Linux without a GPU, on lavapipe: Mesa's software Vulkan. The Linux
+    # gem is the wgpu backend (docs/wgpu.md Phase 6), whose kernels are
+    # WGSL compiled at run time, so what this holds is that every kernel
+    # compiles and computes what the suites say on a Vulkan that is not
+    # the author's RADV: the whole of `rake` (rubocop, the Ruby tests, the
+    # engine's Rust tests, the closed-form check). lavapipe binds 128 MiB
+    # at most, which the fixtures are under; the real models are the
+    # oracle tasks, which need a GPU and a checkpoint on disk.
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
-      CUDA_HOME: /usr/local/cuda-12.9
-    steps:
-      - uses: actions/checkout@v7
-
-      # Only to fetch and check the archive: mlx_prebuilt.rb is plain Ruby.
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: "3.4"
-
-      - name: Install the CUDA toolkit, cuDNN and OpenBLAS
-        # The packages takahashim/mlx-prebuilt built the archive with, from
-        # NVIDIA's own repository, and libclang for bindgen. The driver's
-        # libcuda comes from the toolkit's stubs, which is all a link needs.
-        run: |
-          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            cuda-libraries-dev-12-9 libcudnn9-dev-cuda-12 libopenblas-dev \
-            libclang-dev
-
-      - name: Cache the prebuilt MLX
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/torobi/mlx-prebuilt
-          key: mlx-linux-${{ hashFiles('lib/torobi/mlx_prebuilt.json') }}
-
-      - name: Cache what cargo builds
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-linux-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-linux-
-
-      - name: Fetch and check the pinned MLX
-        run: |
-          prefix=$(ruby -r./lib/torobi/mlx_prebuilt -e 'print MlxPrebuilt.ensure!')
-          echo "TOROBI_MLX_PREFIX=$prefix" >> "$GITHUB_ENV"
-
-      - name: Bind and link the engine
-        run: |
-          cargo test -p torobi-engine --locked --no-run
-          cargo build -p torobi-engine --locked --bin torobi-engine
-
-  wgpu:
-    # Linux without a GPU, on lavapipe: Mesa's software Vulkan. The wgpu
-    # backend's kernels are WGSL compiled at run time, so what this holds
-    # is that every kernel compiles and computes what the engine's tests
-    # say, on a Vulkan that is not the author's RADV (docs/wgpu.md 3.8 and
-    # Phase 3). lavapipe binds 128 MiB at most, which the fixtures are
-    # well under; the real models are the oracle tasks, which need a GPU.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 40
+      TOROBI_BACKEND: wgpu
+      # Admits the software adapter; without it a machine with no GPU is
+      # refused, which is right everywhere but here.
+      TOROBI_SOFTWARE_GPU: "1"
     steps:
       - uses: actions/checkout@v7
 
@@ -148,6 +92,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
 
       - name: Cache what cargo builds
         uses: actions/cache@v6
@@ -159,9 +108,4 @@ jobs:
           key: cargo-wgpu-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-wgpu-
 
-      - name: Run the engine's tests on lavapipe
-        env:
-          # Admits the software adapter; without it a machine with no GPU
-          # is refused, which is right everywhere but here.
-          TOROBI_SOFTWARE_GPU: "1"
-        run: cargo test -p torobi-engine --locked --no-default-features --features wgpu -- --test-threads=1
+      - run: bundle exec rake

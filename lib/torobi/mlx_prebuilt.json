@@ -15,10 +15,6 @@
         "asset": "mlx-v0.32.2-mlxc-c74db5307cc8ce122f48d97ef951b30578674e7f-macos-arm64.metallib.tar.gz",
         "digest": "20d3b7e10c90a5ce73fe53a8a1b780c11cc67fa04468a8d5d06c5dd4a0f5cf3b"
       }
-    },
-    "linux-x86_64": {
-      "asset": "mlx-v0.32.2-mlxc-c74db5307cc8ce122f48d97ef951b30578674e7f-linux-x86_64-cuda12.tar.gz",
-      "digest": "060f2757a32c819e4bc67098f4000bc8c24a2fc3458f14c151da024fb01d8245"
     }
   }
 }

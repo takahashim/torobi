@@ -444,7 +444,7 @@ CPU backend(Linux CPU の MLX build)は pin に無い(plan.md §5)。本計画�
 | x についての勾配が取れる | `value_and_grad` で `sum(quantized_matmul(x, …))` を x で微分 |
 | **weight についての勾配は MLX が断る** | 例外になることをテストで固定する(§3.2 の根拠) |
 | **scales / biases についての勾配は MLX が返す**(見込み) | 返るならそれを固定し、「Torobi が断るのは方針」と §3.2 に書く。返らなければ §3.2 を直す |
-| **Linux CUDA で同じ 6 つが通る、g64 で** | bear1(RADV は MLX に無いので対象外)ではなく RTX 3080 機で。`group_size` は 32 / 64 / 128 の 3 つとも(§2.3 のシンボルに 64 が見えない)。CI の ubuntu は bind + link まで |
+| **Linux(wgpu)で同じ 6 つが通る、g64 で** | bear1 の wgpu で(2026-12-06、Phase 6: Linux の経路は wgpu になり、CUDA の行はこれに置き換える)。元の文: RTX 3080 機で。`group_size` は 32 / 64 / 128 の 3 つとも(§2.3 のシンボルに 64 が見えない)。CI の ubuntu は bind + link まで |
 
 出口: 上の 7 行。Linux で通らなければ、計画はここで止めて原因を plan.md §15 に書く。
 

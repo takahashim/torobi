@@ -1313,3 +1313,34 @@ merge 後: Rust wgpu 199 本、MLX CPU 217 本、`rake`(wgpu、524 runs)、clipp
 
 `--start` は graph の digest を照合するので dtype をまたいでは使えない(bf16 の run は自分の draw で
 始める。seed 3 の A は f32 と bit まで同じなので、同じ初期値になる)。
+
+### 2026-12-06 Phase 6: Linux の配布を wgpu に
+
+やったこと(bear1 で確かめられる範囲。NVIDIA は機材が無く未実測のまま):
+
+- `lib/torobi/mlx_prebuilt.json` から `linux-x86_64`(MLX CUDA 12 の archive)を落とした。Linux で
+  MLX を要求されると、wgpu が既定であることを言う `Refused` になる。MLX CUDA の source build は
+  `TOROBI_MLX_PREFIX` を立てた時だけ残る。
+- `rake platform_gem` は Linux で wgpu の拡張を詰める(`stage_runtime_headers` は MLX CUDA build
+  以外では何もしない)。bear1 で `torobi-0.1.2-x86_64-linux.gem` が 3.2 MB(arm64-darwin は MLX を
+  静的リンクして 15.6 MB)。空の GEM_HOME に `gem install --local` し、checkout の外から
+  `tools/smoke.rb`(require → 1 step)が RADV と lavapipe(`TOROBI_SOFTWARE_GPU=only`)の両方で通る。
+  `tools/smoke.rb` は MLX build の時だけ metallib を探す。
+- CI(`ci.yml`): ubuntu の job は CUDA toolkit を入れて bind と link だけしていたのを、lavapipe で
+  `bundle exec rake` の全部(rubocop、Ruby のスイート、Rust のテスト、閉形式の check)に替えた。
+  以前の `wgpu` job(engine のテストのみ)はこれに含まれる。
+- release(`release.yml`): `compile-linux`(ubuntu-22.04 × Ruby 3.3 / 3.4 / 4.0、`TOROBI_BACKEND=wgpu`)
+  と `native-gem-linux`(fat gem を組み、lavapipe で install → require → device 名を出す)を足し、
+  GitHub Release と RubyGems への publish は両 platform gem を待つ。
+- README の Requirements / Install、docs/plan.md §11.5 の表、docs/vendoring.md(pin を落とした日と
+  理由)、docs/qlora.md Phase 0 の「Linux CUDA で g64」の行を wgpu に。
+
+**lavapipe で Ruby のスイートを回すと**(bear1、`TOROBI_SOFTWARE_GPU=only`)524 runs のうち 6 つが
+`max_storage_buffer_binding_size` 128 MiB で落ちる: ModernBERT(ruri-v3-130m)と Qwen2.5-0.5B の
+公開 checkpoint を開く parity テストで、embedding 表 1 本が 208〜604 MB。これらは checkpoint が
+HF cache に無ければ skip するので(`test/support/parity.rb`)、CI の ubuntu では走らない。
+RADV では 524 runs 全部通る(上)。
+
+**Phase 6 の出口**: Linux の install の経路に MLX も CUDA も無い。NVIDIA の Vulkan は README に
+「未実測」と書いた。4 bit(QLoRA)の wgpu は Phase 4 で通っている(`qlora_test.rb` は RADV で
+通る。lavapipe では上の 128 MiB)。

@@ -82,8 +82,10 @@ module MlxPrebuilt
   def entry
     pin.fetch("platforms").fetch(platform) do
       raise Refused, "no MLX archive is pinned for #{platform} in #{PIN_PATH}. " \
-                     "Build one with takahashim/mlx-prebuilt and `rake mlx:pin`, " \
-                     "or set TOROBI_MLX_PREFIX to a prefix you built yourself."
+                     "On Linux torobi computes with its wgpu backend over Vulkan, which " \
+                     "needs no MLX (TOROBI_BACKEND=wgpu, the default there; docs/wgpu.md). " \
+                     "For an MLX build, build one with takahashim/mlx-prebuilt and " \
+                     "`rake mlx:pin`, or set TOROBI_MLX_PREFIX to a prefix you built yourself."
     end
   end
 

@@ -92,10 +92,10 @@ task :metallib do
 end
 
 # The platform gem: the extension already built, one per Ruby ABI under
-# `lib/torobi/<abi>/`, and on Linux the JIT headers MLX's CUDA backend
-# needs at run time. No `extensions`, so installing compiles nothing and a
-# Rust toolchain is not required (docs/plan.md section 11.5,
-# notes/plan-linux-platform-gem.md).
+# `lib/torobi/<abi>/`: MLX on a Mac, wgpu on Linux (docs/wgpu.md Phase 6;
+# an MLX CUDA build adds the JIT headers it needs at run time). No
+# `extensions`, so installing compiles nothing and a Rust toolchain is not
+# required (docs/plan.md section 11.5).
 #
 # Locally this stages the one ABI this machine's Ruby built. The release
 # workflow builds each ABI on its own runner and runs the same assembly
@@ -137,7 +137,9 @@ end
 # than being fetched. macOS has no equivalent: its kernels are one file,
 # `mlx.metallib`, which is fetched on first use.
 def stage_runtime_headers
-  return if MlxPrebuilt.metal?
+  # Only an MLX CUDA build has any; the Linux gem is wgpu (docs/wgpu.md
+  # Phase 6) and the Metal kernels are one file fetched on first use.
+  return if backend != "mlx" || MlxPrebuilt.metal?
 
   prefix = with_mlx
   require "fileutils"
