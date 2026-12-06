@@ -42,7 +42,12 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::Add => binary(gpu, "a + b", x(0)?, x(1)?)?,
         Prim::Sub => binary(gpu, "a - b", x(0)?, x(1)?)?,
         Prim::Mul => binary(gpu, "a * b", x(0)?, x(1)?)?,
-        Prim::Div => binary(gpu, "a / b", x(0)?, x(1)?)?,
+        // The driver's a / b is a * (1 / b), up to 1.8 ulp off; f32's is
+        // mended to about half an ulp (wgsl.rs, `div_f32`).
+        Prim::Div => {
+            let f32 = Ct::of(promote(x(0)?.dtype, x(1)?.dtype)?)? == Ct::F32;
+            binary(gpu, if f32 { "div_f32(a, b)" } else { "a / b" }, x(0)?, x(1)?)?
+        }
         Prim::Pow => {
             ensure!(Ct::of(promote(x(0)?.dtype, x(1)?.dtype)?)? == Ct::F32, "pow is written for floats");
             binary(gpu, "pow_f32(a, b)", x(0)?, x(1)?)?
@@ -52,8 +57,8 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::AddScalar(c) => scalar_form(gpu, "a + s", x(0)?, *c)?,
         Prim::SubScalar(c) => scalar_form(gpu, "a - s", x(0)?, *c)?,
         Prim::MulScalar(c) => scalar_form(gpu, "a * s", x(0)?, *c)?,
-        Prim::DivScalar(c) => scalar_form(gpu, "a / s", x(0)?, *c)?,
-        Prim::RdivScalar(c) => scalar_form(gpu, "s / a", x(0)?, *c)?,
+        Prim::DivScalar(c) => scalar_form(gpu, "div_f32(a, s)", x(0)?, *c)?,
+        Prim::RdivScalar(c) => scalar_form(gpu, "div_f32(s, a)", x(0)?, *c)?,
 
         Prim::Neg => same_dtype(gpu, x(0)?, &["-a", "-a", ""])?,
         Prim::Abs => same_dtype(gpu, x(0)?, &["abs(a)", "abs(a)", "a"])?,
@@ -61,7 +66,8 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::Sign => same_dtype(gpu, x(0)?, &["sign(a)", "sign(a)", "u32(a != 0u)"])?,
         Prim::Relu => same_dtype(gpu, x(0)?, &["max(a, 0.0)", "max(a, 0)", "a"])?,
         Prim::Sqrt => float_fn(gpu, x(0)?, "sqrt(a)")?,
-        Prim::Rsqrt => float_fn(gpu, x(0)?, "inverseSqrt(a)")?,
+        // inverseSqrt is held to 2 ulp; one Newton step makes it rounded.
+        Prim::Rsqrt => float_fn(gpu, x(0)?, "rsqrt_f32(a)")?,
         Prim::Exp => float_fn(gpu, x(0)?, "exp_f32(a)")?,
         Prim::Log => float_fn(gpu, x(0)?, "log(a)")?,
         Prim::Cos => float_fn(gpu, x(0)?, "cos_f32(a)")?,

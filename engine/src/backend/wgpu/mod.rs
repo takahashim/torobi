@@ -1122,6 +1122,92 @@ mod tests {
         }
     }
 
+    /// Division is mended to about half an ulp (wgsl.rs, `div_f32`), and
+    /// what the mending cannot take (infinities, zeros, NaN, a divisor
+    /// whose reciprocal overflows) is the driver's own quotient.
+    #[test]
+    fn division_is_rounded_and_keeps_its_special_values() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let inf = f32::INFINITY;
+        let a = [1.0f32, -3.0, 0.0, 1.0, inf, 1.0, -inf, f32::NAN, 1.0, 1e30, 1.0, 7.0, 0.0];
+        let d = [3.0f32, 7.0, 5.0, 0.0, 2.0, inf, -inf, 1.0, 1e-39, 1e-10, -0.0, 7.0, 0.0];
+        let got = read(&b.run(&Prim::Div, &[&f32s(&a, &[13]), &f32s(&d, &[13])]).unwrap());
+        for i in 0..a.len() {
+            let want = a[i] / d[i];
+            let ok = (want.is_nan() && got[i].is_nan()) || want == got[i] || (want.is_finite() && want != 0.0 && ((got[i] - want) / want).abs() < 1e-6);
+            assert!(ok, "{} / {} gave {} (want {want})", a[i], d[i], got[i]);
+        }
+        // a/b against the correctly rounded quotient, bit for bit on most
+        let mut rng = Lcg(20_261_210);
+        let (x, y) = (rng.f32s(4096, 100.0), rng.f32s(4096, 100.0));
+        let got = read(&b.run(&Prim::Div, &[&f32s(&x, &[4096]), &f32s(&y, &[4096])]).unwrap());
+        // Where `fma` is not fused (lavapipe's is a multiply and an add),
+        // the mending is good to an ulp rather than half of one.
+        let fused = b.0.info.device_type != wgpu::DeviceType::Cpu;
+        let off = (0..4096)
+            .filter(|&i| y[i] != 0.0 && got[i] != ((x[i] as f64) / (y[i] as f64)) as f32)
+            .count();
+        assert!(off < if fused { 41 } else { 820 }, "{off} of 4096 quotients not rounded to nearest");
+    }
+
+    /// A norm's scale is one number for the whole row, so its error is a
+    /// bias on every value (wgsl.rs, `layer_norm`). Rows with one massive
+    /// channel, as Qwen's first token has, against f64: the scale each row
+    /// was given, fitted to the rest of `got` by least squares, within 0.75
+    /// of its ulp: rounded once, that is, where the driver's division and
+    /// `inverseSqrt`, rounded each in turn, left 2.5.
+    #[test]
+    fn a_norm_s_scale_is_right_on_a_row_with_a_massive_channel() {
+        use crate::backend::{Backend, Prim};
+        let b = backend();
+        let (rows, h) = (64usize, 896usize);
+        let mut rng = Lcg(20_261_209);
+        let mut x = rng.f32s(rows * h, 2.0);
+        for r in 0..rows {
+            x[r * h + (r * 37) % h] = 300.0 + 20.0 * r as f32;
+        }
+        let w: Vec<f32> = rng.f32s(h, 0.5).iter().map(|v| 1.0 + v).collect();
+        let xv = f32s(&x, &[rows as i32, h as i32]);
+        let wv = f32s(&w, &[h as i32]);
+        let rms = read(&b.run(&Prim::RmsNorm { eps: 1e-6 }, &[&xv, &wv]).unwrap());
+        let ln = read(&b.run(&Prim::LayerNorm { eps: 1e-5 }, &[&xv, &wv]).unwrap());
+        for (what, got) in [("rms_norm", &rms), ("layer_norm", &ln)] {
+            let mut worst = 0f64;
+            for r in 0..rows {
+                let row: Vec<f64> = x[r * h..(r + 1) * h].iter().map(|&v| v as f64).collect();
+                let (shift, eps) = if what == "rms_norm" { (0.0, 1e-6) } else { (row.iter().sum::<f64>() / h as f64, 1e-5f32 as f64) };
+                let var = row.iter().map(|v| (v - shift).powi(2)).sum::<f64>() / h as f64;
+                let scale = 1.0 / (var + eps).sqrt();
+                // got = (1 + bias) e + c w: the scale and, for layer_norm,
+                // the mean's rounding, fitted by least squares over the row
+                // but its massive channel, whose own roundings would lead
+                let (mut see, mut sew, mut sww, mut sge, mut sgw) = (0f64, 0f64, 0f64, 0f64, 0f64);
+                for j in (0..h).filter(|&j| j != (r * 37) % h) {
+                    let e = (row[j] - shift) * scale * w[j] as f64;
+                    let (g, wj) = (got[r * h + j] as f64 - e, w[j] as f64 * scale);
+                    see += e * e;
+                    sew += e * wj;
+                    sww += wj * wj;
+                    sge += g * e;
+                    sgw += g * wj;
+                }
+                let bias = if what == "rms_norm" { sge / see } else { (sge * sww - sgw * sew) / (see * sww - sew * sew) };
+                // in ulps of the f32 scale
+                let ulp = {
+                    let s32 = scale as f32;
+                    (f32::from_bits(s32.to_bits() + 1) - s32) as f64
+                };
+                worst = worst.max(bias.abs() * scale / ulp);
+            }
+            eprintln!("{what}: worst row's scale {worst:.2} ulp");
+            // An unfused `fma` (lavapipe's) leaves the Newton step's
+            // residual rounded, and the scale an ulp and a half off.
+            let bound = if b.0.info.device_type == wgpu::DeviceType::Cpu { 2.0 } else { 0.75 };
+            assert!(worst < bound, "{what}: a row's scale off by {worst:.2} ulp");
+        }
+    }
+
     /// A long K is split into parts summed apart (`split_k`): the part
     /// boundaries, a K that is not a multiple of 16 (the scalar loads) and
     /// one that is (the vector loads of a full 128 × 128 tile), every
@@ -1471,6 +1557,14 @@ mod precision_probe {
             e.sort_by(|a, b| a.partial_cmp(b).unwrap());
             println!("{label:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", e[e.len() / 2], e[e.len() * 99 / 100], e[e.len() - 1]);
         }
+        // and a / b, which WGSL allows 2.5 ulp
+        let n = 200_000usize;
+        let xs: Vec<f32> = (0..n).map(|_| (1e-3 + 1e3 * rng.next()) as f32).collect();
+        let ys: Vec<f32> = (0..n).map(|_| (1e-3 + 1e3 * rng.next()) as f32).collect();
+        let got = read(&b.run(&Prim::Div, &[&f32s(&xs, &[n as i32]), &f32s(&ys, &[n as i32])]).unwrap());
+        let mut e: Vec<f64> = (0..n).map(|i| ulps(got[i], xs[i] as f64 / ys[i] as f64)).collect();
+        e.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("{:20} ulps: median {:6.2}  p99 {:7.2}  max {:8.2}", "div", e[n / 2], e[n * 99 / 100], e[n - 1]);
     }
 
     /// A GEMM over Qwen's vocabulary (K = 151936) against f64, as the
