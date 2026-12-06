@@ -198,7 +198,7 @@ def compare(a, b, tolerance)
     printf("%-50s max|Δ| %.3e  scale %.3e  relative %.3e%s\n", path, absolute, scale, relative,
            flag)
   end
-  unless ia["losses"].empty?
+  unless ia["losses"].empty? || ib["losses"].empty?
     puts "losses:"
     ia["losses"].zip(ib["losses"]).each_with_index do |(x, y), i|
       printf("  step %2d  %.6f  %.6f  Δ %.2e\n", i + 1, x, y, (x - y).abs)

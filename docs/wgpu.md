@@ -1279,3 +1279,37 @@ seed 違いの幅(0.015)の中。所要 35 分で変わらず(ModernBERT の ste
 E(GEMM)は f32 tile の 1.1〜1.5 TFLOPS を上げる話で、Phase 5 で 0.6 → 1.4 にした続き: LDS の bank
 conflict と占有率(register 128 本で 1 CU に 2 wave)を見る必要があり、別の campaign。どちらも Phase 6
 (配布)を止めるものではない。
+
+### 2026-12-06 origin/main(0.1.2)を取り込む
+
+feat-wgpu は Phase 4〜5 を 3 つの commit にして、origin/main(0.1.2、37 commit: PEFT adapter の読み戻し、
+trainable tokens、adapter の dropout、軽い checkpoint、dtype 指定の export、`ModelFiles`)を merge した。
+conflict は 4 ファイル(init、checkpoint、export、session)で、どれも「上流が MLX を直接呼ぶ」対
+「こちらは `Backend` を通す」の形。解消の方針は上流の機能をそのまま trait の上に乗せること:
+
+- `kaiming_uniform` の bound 1 / sqrt(fan_in)(上流の修正)を `Prim::Uniform` で引く。
+- 軽い checkpoint の filter(`light` / `argnums`)を `b.save_safetensors` の前に置く。
+- `export::write_as` は `b.cast` で dtype を変えてから書く。
+- accumulated step の part ごとの key は新しい `Prim::PartKey(n)`: MLX は上流と同じ
+  `mlx_random_split_num(key, n + 2)[n + 1]` なので 0.1.2 と同じ数を引く。wgpu は philox の counter の
+  第 2 語を 2 にして、`SplitKey`(1)とも draw とも重ならない列から取る。
+- 上流のテスト 2 本(kaiming の bound、dtype export)は `backend::testing` で読む。
+
+merge 後: Rust wgpu 199 本、MLX CPU 217 本、`rake`(wgpu、524 runs)、clippy は上流にもある
+`save` の dead code 2 件のみ。検証の再実行(PyTorch 比較、bf16 対 f32、全体と ModernBERT の f64 比較、
+方向微分)は下。
+
+**merge 後の再検証**(LoRA の初期値は上流の kaiming 修正で変わる: bound が sqrt(6 / fan_in) から
+1 / sqrt(fan_in) になり、|g| は 4.76 → 1.94。PyTorch は同じ初期値を checkpoint から読むので比較は
+そのまま成り立つ):
+
+| | 結果 |
+| --- | --- |
+| f32 LoRA 20 step 対 PyTorch | step 1 Δ 9.5e-7、step 10 2.9e-6、step 20 1.8e-5(11.687795 対 11.687777)。勾配の最大相対 8.6e-4(同じ `v_proj.lora_B`) |
+| bf16 LoRA(行列コア)対 f32、同じ A | step 20 で 11.6952 対 11.6878(Δ 7.4e-3、bf16 の step 0 の差 3.8e-3 と同じ桁) |
+| Qwen 全体 f32 対 merge 前の dump | 損失は bit まで同じ、勾配は最大 1.9e-5(reduce の和の順) |
+| ModernBERT 対 f64 | 損失 Δ 7.3e-7、勾配の中央値 6.4e-6、最大 4.7e-4(pad 行を除く) |
+| 方向微分 f32 LoRA | 相対差 2.2e-5 |
+
+`--start` は graph の digest を照合するので dtype をまたいでは使えない(bf16 の run は自分の draw で
+始める。seed 3 の A は f32 と bit まで同じなので、同じ初期値になる)。
