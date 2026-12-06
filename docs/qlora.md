@@ -98,7 +98,7 @@ checkpointing が無いので、長い系列は batch 1 で測ってから言う
 | export | `lib/torobi/export.rb` `refuse_adapted!`、`engine/src/export.rs:98-101` | adapter つきの run は書かずに断る。merge は未実装(「checkpoint が両方を持っているので失われない」)。engine 側は**全パラメータを `as_dtype(Float32)` して書く**。adapter 無しの run は `refuse_adapted!` を通る |
 | `param_norm` | `engine/src/state.rs:220` | `self.params` **全体**の global norm。trainable に限っていない |
 | op 語彙 | `config/ops.yml`(単一の真実)→ `lib/torobi/shape.rb`(形規則)、`engine/src/op.rs`(enum と parse)、`engine/src/interp.rs`(実行) | 属性つき op の前例: `cast` の `dtype`、`sdpa` の `scale` / `causal` |
-| 勾配 | `engine/src/mlxc/transforms.rs` | `mlx_value_and_grad`。backward は MLX の VJP。手書きの backward は無い |
+| 勾配 | `engine/src/autodiff.rs` | engine 自前の backward(docs/wgpu.md §3.2)。MLX の `mlx_value_and_grad` は wgpu の Phase 4 で消した |
 
 ### 2.2 ない
 
