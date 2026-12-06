@@ -401,7 +401,7 @@ impl Gpu {
         if x > cap || y > cap || z > cap {
             bail!("a dispatch of {x} × {y} × {z} workgroups is more than this device runs ({cap} per dimension)");
         }
-        let meta_slab = self.pool.take((meta.len() * 4) as u64)?;
+        let meta_slab = self.take((meta.len() * 4) as u64)?;
         self.queue
             .write_buffer(meta_slab.buffer(), 0, &super::host::bytes_of(meta));
         let mut entries: Vec<wgpu::BindGroupEntry> = inputs
@@ -560,6 +560,14 @@ impl Gpu {
             }
             state.timed.clear();
         }
+    }
+
+    /// A buffer from the pool. At the limit, with buffers freed since the
+    /// last submit in the way, this sends what is recorded and waits, so
+    /// that those go back to the driver and the request fits (pool.rs).
+    /// Not to be called with the encoder state locked: `wait` takes it.
+    pub fn take(&self, bytes: u64) -> Result<Slab> {
+        self.pool.take(bytes, || self.wait())
     }
 
     /// Sends what has been recorded.
