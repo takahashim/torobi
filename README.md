@@ -294,7 +294,7 @@ Both backends train all of the above. On a Radeon 780M, a Qwen2.5-0.5B
 LoRA step (8 rows of 128 tokens) takes about 2.4 s in f32 and 1.5 s in
 bf16; `docs/wgpu.md` has where that time goes.
 
-The version is 0.1.2 and the API still moves.
+The version is 0.2.0 and the API still moves.
 
 ## License
 
