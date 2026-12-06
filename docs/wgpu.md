@@ -1475,3 +1475,201 @@ A/B、Qwen f32 LoRA 10 step 24.0 s、ModernBERT 11.3〜11.6 s)。
 
 残る 2 倍が何かは、op ごとに中間値を f64 と比べないと分からない。PyTorch f32 自身も f64 から
 最悪 4.4e-4 離れており、同じ f32 の幅の中での違い。
+
+### 2026-12-06 op ごとの中間値を f64 と: 2 倍は小さい GEMM の 1 本の鎖
+
+上の節の「残る 2 倍」を、op ごとに f64 と比べて探した。Qwen2 LoRA の graph の各所
+(各層の入力、2 つの norm の出力、q / k / v、attention の出力(o_proj の入力)、o_proj、
+残差の途中、gate / up、SwiGLU、down_proj、最後の norm、logits、計 314 箇所)に、
+値を名前で tap し(`stat: :full`)、0 の batch field を足して `field_gradients` でその点の
+勾配を取った(0 を足すので forward は変わらない)。PyTorch(f32、f64)は同じ点に hook を掛けて
+値と `retain_grad` の勾配を取る。実 batch(上の節の 4 行、seq 96)、pad 位置を除く
+相対 L2 誤差の層の中央値:
+
+| | forward torobi | forward torch f32 | backward torobi | backward torch f32 |
+| --- | --- | --- | --- | --- |
+| logits | 3.6e-6 | 2.0e-6 | 4.0e-6 | 1.9e-5 |
+| hidden(最後の norm の出力) | 2.9e-6 | 1.7e-6 | **1.4e-4** | 2.5e-5 |
+| 各層の q / v / mlp など | ≈ torch の 1.1 倍 | | ≈ torch の 2.5〜2.9 倍 | |
+
+forward は互角で、backward は最初の一歩で 5.5 倍になり、その比のまま全層へ流れていた。
+logits の勾配(cross-entropy の backward)は torch より 5 倍正確で、それに埋め込み表を掛けた
+hidden の勾配(`dlogits @ W`、K = 語彙 151936)で 35 倍悪くなる。同じ入力の f64 の積と比べると、
+torobi の GEMM そのものが 1.38e-4、numpy の f32 BLAS は 6.8e-7。
+
+原因は kernel の選び方: M = 384(4 行 × 96)、N = 896 はタイル 3 × 7 = 21 で、tiled kernel の
+条件(24 以上)に届かず 64 × 64 の kernel に回っていた。こちらは K を 1 本の鎖で足すので、
+K = 151936 の和がそのまま丸めに出る。直したのは 2 つ:
+
+- 64 × 64 の kernel も slab(16)ごとの部分和を `acc` に足す二段にした(`matmul_tiled` と同じ)。
+- tiled kernel を「M と N がどちらも 64 以上」でも選ぶ。どちらの kernel でも精度は同じになった
+  ので、選び方は速さだけの問題で、測ると tiled がほぼどこでも速い(下表)。
+
+GEMM bench(`gemm_throughput_at_training_shapes` に小さい形を足して、`TOROBI_WGPU_GEMM` で
+強制、ms、NN):
+
+| M × K × N | 64 × 64 | tiled |
+| --- | --- | --- |
+| 384 × 151936 × 896 | 189.7 | 94.7 |
+| 384 × 896 × 896 | 1.22 | 0.68 |
+| 384 × 896 × 128(タイル 3 個) | 0.33 | 0.19 |
+| 128 × 896 × 896 | 0.54 | 0.28 |
+| 32 × 896 × 896 | 0.31 | 0.36 |
+| 384 × 896 × 8(LoRA の rank) | 0.20 | 0.29 |
+| 8 × 151936 × 896 | 48.6 | 48.3 |
+
+効果(実 batch、f64 との max|Δ| / max|g|、LoRA の lora_B 48 行列):
+
+| | 中央値 | 最悪 |
+| --- | --- | --- |
+| torobi、前 | 1.40e-4 | 1.01e-3 |
+| torobi、二段 + kernel の選び方 | 1.48e-5 | 1.21e-4 |
+| torobi、さらに split-K(下) | 5.69e-6 | 3.85e-5 |
+| PyTorch f32(CPU)、`cross_entropy` | 5.88e-5 | 4.42e-4 |
+| PyTorch f32(CPU)、logsumexp を素直に書いた loss | 6.42e-6 | 2.58e-5 |
+
+**PyTorch f32 が f64 から遠かったのは、PyTorch の cross-entropy だった。** f64 の logits を
+f32 に丸めて cross-entropy だけを比べると、`torch.nn.functional.cross_entropy`(torch 2.15、
+CPU)は loss で −2.3e-5、logits の勾配で相対 1.9e-5 ずれる。同じ f32 で max を引いて exp、
+sum、log と書くと −1.4e-8 と 2.2e-7。`torch.exp` は 0.56 ulp、`torch.sum` は長さによらず
+3e-8 で、`log_softmax` の kernel だけが語彙の長さに比例して悪くなる(V = 1000 で 2.7e-7、
+151936 で 4.5e-6、600000 で 3.4e-5): 長い鎖の和に見える(source は見ていない)。それが backward
+の起点で、全層に同じ比で流れる。loss をそう書き換えた PyTorch が上表の最下行で、比べるならこちら。
+上の rpeft-torobi の parity で torch f32 を「f32 の床」としたのは、この分だけ甘かった。
+
+**split-K。** 二段にしても K = 151936 は 16 の部分和を 9496 回順に足す鎖で、`dlogits @ W` は
+同じ入力の f64 の積から 1.4e-5(numpy の f32 BLAS は 6.8e-7)。tiled kernel が K を部品に分け、
+部品ごとの C を先頭軸の reduce で足すようにした(`split_k`: K が 4096 を超えると、部品の長さが
+4096 以下になる数に分ける。`TOROBI_WGPU_SPLIT_K` で長さを変えられ、0 で切る。kernel は
+`wg.z = 部品 · batch + bi` で自分の K の範囲を知る)。`dlogits @ W` は 3.9e-7 になり、BLAS より近い。
+
+部品の長さ(ms は GEMM bench、step は 10 step、同じ GPU 状態で A/B):
+
+| 長さ | 384 × 151936 × 896 | 1024 × 151936 × 896 | 896 × 16384 × 4864 | Qwen 8 × 128 | Qwen 4 × 96 | ModernBERT |
+| --- | --- | --- | --- | --- | --- | --- |
+| 分けない | 90.2 | 245 | 112 | 23.88 s | 10.01 s | 11.53 s |
+| 2048 | 80.4 | 221 | 117 | 23.36 s | 9.31 s | 11.68 s |
+| 4096 | 78.8 | 215 | 115 | 23.37 s | 9.28 s | 11.56 s |
+| 8192 | 81.1 | 220 | 115 | 23.62 s | 9.76 s | 11.55 s |
+
+4096 にした(2048 は ModernBERT の K = 2304 を分けて遅くなる)。テストは部品の境、16 の倍数で
+ない K、4 つの layout、畳まない batch を f64 と比べる(`a_long_k_is_split_and_every_part_lands`、
+lavapipe でも)。
+
+まとめ: 実 batch の LoRA 勾配は、PyTorch f32(素直な loss)と同等(中央値 0.85 倍、最悪 1.5 倍)
+になった。10 step は、最初の状態から Qwen 4 × 96 が 13.21 → 9.28 s、8 × 128 が 24.03 → 23.37 s、
+ModernBERT は変わらない。
+
+調べ方の道具(Qwen2 の graph に tag を挟む Ruby と、同じ点に hook を掛ける PyTorch)は
+commit していない。
+
+seq 512 の合成 batch で GEMM の二段が効いたのも、短い batch で効かなかったのも同じ理由で、
+長い batch は M が大きく tiled kernel に乗り、短い batch は 64 × 64 の kernel に落ちていた。
+
+### 2026-12-07 cross-entropy の p − 1 と、行の和
+
+上の節の最後で残った差(最悪の LoRA 勾配が PyTorch の 1.5 倍)は、op ごとに見ると出口側に寄って
+いた: logits と hidden の勾配が PyTorch の 1.2 倍で、L20〜23 の attention の逆伝播で v の勾配が
+1.5〜1.85 倍に広がる。入口を切り分けると、torobi 自身の f32 logits を入れた cross-entropy の逆伝播
+が、同じ logits の f64 から 1.16e-6(PyTorch の logsumexp 版は 1.54e-7)だった。ずれは二つ。
+
+- **確信した行の p − 1。** 正解の確率が 0.9998 のような位置で、正解の勾配 p − 1 は残りの項の和
+  そのもの。kernel は exp の和を、最大値の項(ちょうど 1)と小さな項を同じスレッドの和に混ぜて
+  いたので、小さな項は 1 の ulp に丸められた。位置ごとの誤差は 4.6e-4 まであった。
+- **行の和の偏り。** 大きな項(0.5 など)を持つスレッドに 600 ほどの小さな項を足すと、半 ulp に
+  満たない項が毎回切り捨てられ、和が系統的に小さくなる。行の確率すべてに、倍率で 1e-6 前後のずれ
+  が乗っていた(形のずれは 1.9e-8 で、exp は正しい)。
+
+直し方(wgsl.rs の `EXP_SUM`、softmax・logsumexp・cross-entropy とその逆伝播が共有する):
+
+- 最大値と等しい項は数えるだけにして(`c`)、残りを別に足す(`s`)。`z = c + s` の丸めは 1 回。
+  正解が最大値のとき、勾配は `((e − c) − s) / z` で、`e − c` は厳密になる。loss は
+  `log1p((c − 1) + s)` で取る(WGSL の log は 1 の近くで 2^-21 の絶対誤差しか約束しないので、
+  |x| < 1/16 では atanh の級数を使う `log1p_f32` を prelude に足した)。
+- スレッドごとの和は Kahan の補正付き加算にする。ただし Mesa(RADV)のコンパイラは
+  `(u − s) − y` を 0 と見て補正を消していた(Kahan を入れても結果がビット単位で同じだった)。そこで
+  `u` を `r >> 31`(buffer に入る行では 0、コンパイラには分からない)との xor に通す。
+
+結果(Qwen2.5-0.5B の LoRA、実 batch 4 行 × seq 96、f64 との差):
+
+| | cross-entropy 逆伝播単体 | LoRA 勾配の中央値 | LoRA 勾配の最悪 |
+| --- | --- | --- | --- |
+| 直す前 | 1.16e-6 | 5.69e-6 | 3.85e-5 |
+| 最大値の項を別に | 4.51e-7 | 4.43e-6 | 2.39e-5 |
+| + Kahan(消されていた) | 4.51e-7 | 4.43e-6 | 2.39e-5 |
+| + Kahan(xor で守る) | 4.78e-8 | 4.11e-6 | 1.60e-5 |
+| PyTorch f32(logsumexp 版) | 1.54e-7 | 6.42e-6 | 2.58e-5 |
+
+1 batch の最悪値はぶれやすいので、同じデータの別の 5 batch でも比べた(6 batch、LoRA 勾配 288 個):
+
+| | 中央値 | 90% 点 | 最悪 |
+| --- | --- | --- | --- |
+| torobi | 3.83e-6 | 8.89e-6 | 1.91e-5 |
+| PyTorch f32(logsumexp 版) | 6.48e-6 | 1.15e-5 | 3.15e-5 |
+
+torobi の方が f64 から遠いのは 288 個中 57 個で、比の中央値は 0.62。どの batch でも中央値・最悪
+とも torobi の方が近い。sdpa の逆伝播は、入口が直ると PyTorch 以下になったので触っていない。
+
+テスト `softmax_and_cross_entropy_keep_what_a_confident_row_is_made_of` は、確信した行、大きな
+項の後ろに小さな項が並ぶ行、平らな行を f64 と比べる。直す前の kernel では loss で落ち、Kahan の
+xor を外すと row 1 の勾配(2.9e-6)で落ちる。ignored の `reductions_error_against_f64` では
+softmax が 8.8e-8 から 5.6e-8 になった。
+
+速さは変わらない(10 step: Qwen 8 × 128 が 23.4 s、4 × 96 が 9.29 s、ModernBERT が 11.57 s。直す前は
+23.37 / 9.28 / 11.56 s)。
+
+### 2026-12-07 同じ形の残り: norm の倍率、和、割り算、行列コアの split-K
+
+cross-entropy の後、softmax と同じ形(1 本の長い和、大きさの違う項の混在、コンパイラに消される
+補正)を残りの kernel で探し、実 batch で測った。
+
+**norm の倍率。** op ごとの比較で PyTorch に負けていたのは順伝播の residual(L3 以降、6 batch とも
+2.56e-7 対 1.1e-7)だけだった。さかのぼると Qwen の先頭トークン(1 つのチャネルが 700〜1600 の
+「巨大な活性」)の RMSNorm で、その行の倍率が約 1.5 ulp ずれ、L3 の MLP が作る 885 という値に乗って
+residual に残っていた。SwiGLU と down_proj の GEMM は、自分の入力に対して PyTorch や numpy と同じか
+それより正確だった。倍率のずれは、ドライバの割り算(`a * (1 / b)`、最大 1.8 ulp)、`inverseSqrt`
+(WGSL は 2 ulp まで)、巨大な項を含む二乗和の木の丸めを、順に一つずつ丸めた合計。
+
+直し方(wgsl.rs の prelude と `BLOCK_SUM2`):
+
+- `two_sum`(Knuth、補正を `oz` = `r >> 31` との xor でコンパイラから守る)で、和を (hi, lo) の組
+  のまま足す: `acc_add`、二乗の丸めも持ち越す `acc_add_sq`、木の各段も TwoSum の `block_sum2`。
+- `norm_scale`: 平均と eps も (hi, lo) のまま Newton の 1 段に入れ、`1 / sqrt(q / n + eps)` を
+  1 回の丸めで出す。LayerNorm は `x − 平均` の丸めも分散に持ち越す(`acc_add_sq_lo`)。
+- `div_f32`(fma による余りで 1 段補正)と `rsqrt_f32`(Newton 1 段)。`Prim::Div`(f32)、
+  `DivScalar`、`RdivScalar`、`Rsqrt` もこれを使う。割り算は最大 1.81 → 0.50 ulp、rsqrt は 0.84 →
+  0.50 ulp。
+
+巨大なチャネルを持つ行で倍率を f64 と比べると(テスト
+`a_norm_s_scale_is_right_on_a_row_with_a_massive_channel`、倍率の ulp で): rms_norm は 2.50 → 0.50、
+layer_norm は 0.60。
+
+**和。** f32 の Sum と Mean(`reduce`、`reduce_long`、`reduce_columns`)も (hi, lo) で足す。勾配の
+ノルム(大きさの違う二乗を 1 スレッドが 700 項ほど足す)と、列の多い先頭軸の和(1 スレッドが全行を
+足す鎖)が対象。鎖を短く切るより、丸めを持ち越す方が鎖の長さに左右されない。ignored の
+`reductions_error_against_f64` では、先頭軸の和 2.52e-7 → 3.56e-8、rms_norm 4.52e-8 → 3.36e-8、
+softmax 5.64e-8 → 4.43e-8。和が無限大になったら誤差の項は 0 にする(`inf − inf` の NaN で、
+`sum(exp(x))` が inf でなく NaN になったのを Ruby のテストが捕まえた)。
+
+**行列コアの split-K。** `matmul_coop` は K 全体を 1 本の鎖で積んでいた。tiled と同じく
+`wg.z = 部品 · batch + bi` で K の範囲を受け取り(部品の長さは 32 の倍数)、部品の C を先頭軸の和で
+足す。f32 の operand を coop に回して(`TOROBI_WGPU_GEMM=coop`)128 × 151936 × 128 を f64 と比べると
+5.55e-4 → 2.95e-4(残りは f16 に丸めて載せる分)。tiled は 1.76e-6 → 2.95e-7。coop のテストに
+K = 9000(短い最後の部品)と 12288(整列)を足した。ついでに、coop の B の倍率に meta 末尾の chunk
+まで渡していたのを直した(余分な 1 本を計算していただけで、結果は変わらない)。
+
+**lavapipe。** llvmpipe の `fma` は 1 回の丸めでない(掛け算と足し算)。補正は効くが半 ulp には
+届かない(割り算は最大 0.74 ulp、norm の倍率は 1.44 ulp)ので、二つのテストはソフトウェアの
+adapter では 1 ulp 台を許す。
+
+結果(実 batch 6 つ、LoRA 勾配 288 個、f64 との差):
+
+| | 中央値 | 90% 点 | torobi の方が遠い |
+| --- | --- | --- | --- |
+| 前節の後 | 3.83e-6 | 8.89e-6 | 57 / 288 |
+| この節の後 | 3.43e-6 | 6.17e-6 | 21 / 288 |
+| PyTorch f32(logsumexp 版) | 6.48e-6 | 1.15e-5 | |
+
+op ごとの比較では、順伝播・逆伝播とも全段で PyTorch より f64 に近くなった(最初の batch の中央値で
+0.56〜0.70 倍。residual の順伝播は 2.02 → 0.67 倍)。速さは変わらない(10 step: 23.5 / 9.33 /
+11.6 s。前は 23.4 / 9.29 / 11.57 s)。
