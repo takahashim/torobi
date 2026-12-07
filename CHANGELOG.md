@@ -4,6 +4,38 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-07
+
+- **Linux computes on Vulkan, through the engine's own wgpu backend.**
+  There is now an x86_64-linux platform gem, built on it: it carries no
+  MLX, fetches nothing, and needs a Vulkan driver rather than a CUDA
+  toolkit (AMD and Intel through Mesa, measured on AMD's RADV; NVIDIA's
+  Vulkan is not yet measured). A source install on Linux builds the same
+  backend. **Until 0.1.2 a Linux install fetched MLX's CUDA 12 build and
+  computed on CUDA; it no longer does.** An MLX build on Linux is still
+  possible from source: `TOROBI_BACKEND=mlx` with `TOROBI_MLX_PREFIX`
+  pointed at an MLX you built. On a Mac nothing changes: the gem is MLX
+  on Metal as before.
+- The two backends share the autodiff, the interpreter, the optimizers
+  and the checkpoint code; what differs is the kernels. Every model the
+  README lists trains on both. On a Radeon 780M a Qwen2.5-0.5B LoRA step
+  of 8 rows × 128 tokens takes about 2.4 s in f32 and 1.5 s in bf16.
+- The wgpu backend's f32 gradients are held to f64: on real Qwen2.5-0.5B
+  LoRA batches they are nearer f64 than PyTorch f32's (median 0.55 of its
+  distance, and every op on the way), by an exp to about an ulp,
+  division and rsqrt to half of one, sums that carry their rounding, a
+  long K split across workgroups, and softmax and cross-entropy that sum
+  the terms at the maximum apart. `docs/wgpu.md` is the record.
+- `TOROBI_WGPU_TRACE=1|sync|gpu` prints the backend's dispatches (the
+  last with GPU timestamps); `TOROBI_SOFTWARE_GPU=1` admits a software
+  Vulkan device such as lavapipe, which CI runs the whole of `rake` on.
+- Both platform gems carry the licenses of the Rust crates compiled into
+  them (`licenses/`).
+- Tools: `tools/op_parity.rb` with `tools/op_parity_torch.py` compare a
+  LoRA step's values and gradients op by op against PyTorch in f64 and
+  f32; `tools/autodiff_parity.rb` holds one build's gradients to
+  another's, and `tools/qwen2_f64_reference.py` says which is right.
+
 ## 0.1.2 - 2026-12-05
 
 - The safetensors format is read and written in one place,
