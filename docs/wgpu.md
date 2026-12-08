@@ -1751,6 +1751,14 @@ GEMM bench(`TOROBI_WGPU_GEMM=coop`、f32 の operand を行列コアに。前 �
 
 積の算術は変わらないので結果はビット一致(bf16 の Qwen 8 × 128、10 step の勾配と損失)。10 step: 14.21 → 11.6 s。
 
+### 2026-12-09 f32 の GEMM の register: 二段の和の値段
+
+f32 の tiled kernel は VGPR 168 本(spill なし)。二段の和の部分和 `p` が 64 本。測るために一時的に 1 本の鎖に
+戻すと 104 本になり、GEMM bench は 5〜15 % 速い(TN 2048 × 896 × 4864: 2.31 → 2.60 TFLOPS)。step では
+5 % 前後に当たる。二段のまま register を減らすには thread の受け持ちを 8 × 4 にする書き直しが要るが、1 k の
+LDS の読みが FMA あたり 1.5 倍になり、差し引きは読めない。上限(FMA を 1 つずつ出して 4 TFLOPS)までの残りは
+dual issue など WGSL から触りにくいところにあると見て、ここで止めた。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
 - **速さ。** 学習 1 step は 780M で約 1.6 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は
