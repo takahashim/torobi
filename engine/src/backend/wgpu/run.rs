@@ -1562,6 +1562,19 @@ fn split_k(k: usize, batch: usize) -> usize {
     k.div_ceil(chunk).min(65535 / batch.max(1)).max(1)
 }
 
+/// How many parts of K a GEMM on the 64 × 64 kernel needs to fill the
+/// device: the thin products of a LoRA (`[1024, 896] @ [896, 8]` and its
+/// gradients) make 14 to 16 tiles, each summing all of K alone, and ran
+/// at a fiftieth of the device's rate. Parts of at least 64 k, until
+/// there are about 192 workgroups (12 compute units, 16 each).
+fn fill_parts(k: usize, m: i32, n: i32, batch: usize) -> usize {
+    let tiles = (m as usize).div_ceil(64) * (n as usize).div_ceil(64) * batch;
+    if tiles == 0 {
+        return 1;
+    }
+    192usize.div_ceil(tiles).min(k / 64).min(65535 / batch.max(1)).max(1)
+}
+
 fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val> {
     ensure!(
         a.ndim() >= 2 && b.ndim() >= 2,
@@ -1659,10 +1672,14 @@ fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val>
     shape.push(n);
     let tiles = gemm_tiles(m, n, batch);
     let coop = tiles && gpu.coop && gemm_on_matrix_cores(a.dtype, b.dtype);
-    let parts = if tiles { split_k(k as usize, batch) } else { 1 };
-    // The chunk of K each part sums, which the tiled kernels read after
-    // the offsets: all of K when there is one part. A multiple of their
-    // slab, 16 or (matrix cores) 32.
+    let parts = if tiles {
+        split_k(k as usize, batch)
+    } else {
+        split_k(k as usize, batch).max(fill_parts(k as usize, m, n, batch))
+    };
+    // The chunk of K each part sums, which the kernels read after the
+    // offsets: all of K when there is one part. A multiple of their slab,
+    // 16 or (matrix cores) 32.
     let chunk = (k as usize).div_ceil(parts).next_multiple_of(if coop { 32 } else { 16 });
     let parts = (k as usize).div_ceil(chunk);
     meta.push(if parts > 1 { chunk as u32 } else { k as u32 });
@@ -1674,14 +1691,20 @@ fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val>
         gpu.clear(out.buffer(gpu)?);
         return Ok(out);
     }
+    // Each part's C to its own slice of `[parts, ...shape]`, summed by the
+    // column reduce; one part writes the output itself.
+    let mut out_shape = shape.clone();
+    if parts > 1 {
+        out_shape.insert(0, parts as i32);
+    }
     if !tiles {
-        let out = alloc(gpu, Dtype::Float32, &shape)?;
+        let out = alloc(gpu, Dtype::Float32, &out_shape)?;
         let name = format!("matmul|{:?}|{:?}", a.dtype, b.dtype);
         let kernel = gpu.kernel(&name, 2, || wgsl::matmul(a.dtype, b.dtype))?;
         let groups = Launch::Grid(
             (n as u32).div_ceil(64),
             (m as u32).div_ceil(64),
-            batch as u32,
+            (batch * parts) as u32,
         );
         gpu.dispatch(
             &kernel,
@@ -1690,13 +1713,10 @@ fn matmul32(gpu: &Arc<Gpu>, a: &Val, b: &Val, ta: bool, tb: bool) -> Result<Val>
             &meta,
             groups,
         )?;
+        if parts > 1 {
+            return reduce(gpu, &out, Some(&[0]), false, Reduce::Sum);
+        }
         return Ok(out);
-    }
-    // Each part's C to its own slice of `[parts, ...shape]`, summed by the
-    // column reduce; one part writes the output itself.
-    let mut out_shape = shape.clone();
-    if parts > 1 {
-        out_shape.insert(0, parts as i32);
     }
     let out = alloc(gpu, Dtype::Float32, &out_shape)?;
     let groups = Launch::Grid(

@@ -1012,20 +1012,23 @@ pub fn rms_norm(x: Dtype, w: Dtype) -> Result<String> {
 // --- matmul ---
 
 /// `C[b] = A[b] @ B[b]` in f32 with 64 × 64 tiles, each thread a 4 × 4
-/// block. `meta = [M, N, K, ta, tb, batch, a_off[batch]..., b_off[batch]...]`;
-/// a transposed operand is read as stored and indexed the other way.
-/// Dispatched as `(ceil(N / 64), ceil(M / 64), batch)`.
+/// block. `meta = [M, N, K, ta, tb, batch, a_off[batch]..., b_off[batch]...,
+/// chunk]`; a transposed operand is read as stored and indexed the other
+/// way. Dispatched as `(ceil(N / 64), ceil(M / 64), parts × batch)`: as in
+/// [`matmul_tiled`], part `s` sums k in `[s · chunk, (s + 1) · chunk)`
+/// into its own C, which is how a thin product (a LoRA's rank 8 against a
+/// thousand rows) gets enough workgroups to fill the device.
 pub fn matmul(a: Dtype, b: Dtype) -> Result<String> {
     let body = format!(
         "var<workgroup> As: array<f32, 1024>;
 var<workgroup> Bs: array<f32, 1024>;
-fn a_at(off: u32, m: u32, k: u32, M: u32, K: u32, ta: u32) -> f32 {{
-    if (m >= M || k >= K) {{ return 0.0; }}
+fn a_at(off: u32, m: u32, k: u32, M: u32, K: u32, ta: u32, kend: u32) -> f32 {{
+    if (m >= M || k >= kend) {{ return 0.0; }}
     if (ta != 0u) {{ return load_a(off + k * M + m); }}
     return load_a(off + m * K + k);
 }}
-fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
-    if (k >= K || n >= N) {{ return 0.0; }}
+fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32, kend: u32) -> f32 {{
+    if (k >= kend || n >= N) {{ return 0.0; }}
     if (tb != 0u) {{ return load_b(off + n * K + k); }}
     return load_b(off + k * N + n);
 }}
@@ -1035,7 +1038,10 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
     let ta = mt[3];
     let tb = mt[4];
     let batch = mt[5];
-    let bi = wg.z;
+    let chunk = mt[6u + 2u * batch];
+    let bi = wg.z % batch;
+    let kbeg = (wg.z / batch) * chunk;
+    let kend = min(K, kbeg + chunk);
     let m0 = wg.y * 64u;
     let n0 = wg.x * 64u;
     let a_off = mt[6u + bi];
@@ -1044,11 +1050,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
     let tn = (li % 16u) * 4u;
     var acc: array<f32, 16>;
     for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = 0.0; }}
-    for (var kb = 0u; kb < K; kb = kb + 16u) {{
+    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
         for (var j = 0u; j < 4u; j = j + 1u) {{
             let e = li * 4u + j;
-            As[e] = a_at(a_off, m0 + e / 16u, kb + e % 16u, M, K, ta);
-            Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb);
+            As[e] = a_at(a_off, m0 + e / 16u, kb + e % 16u, M, K, ta, kend);
+            Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb, kend);
         }}
         workgroupBarrier();
         // A slab's products are summed apart and then added to `acc`, as
@@ -1072,7 +1078,7 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
         for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = acc[i] + p[i]; }}
         workgroupBarrier();
     }}
-    let c_off = bi * M * N;
+    let c_off = wg.z * M * N;
     for (var i = 0u; i < 4u; i = i + 1u) {{
         let m = m0 + tm + i;
         if (m < M) {{
@@ -1326,14 +1332,14 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // split so `e`'s fast index runs along the operand's contiguous
     // dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 136u + m] = f16(v * Sa[m >> 2u][m & 3u]);"
     } else {
-        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 32u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
+        "let m = e / 32u; let k = e % 32u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[m * 40u + k] = f16(v * Sa[m >> 2u][m & 3u]);"
     };
     let b_load = if tb {
-        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let n = e / 32u; let k = e % 32u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[n * 40u + k] = f16(v * Sb[n >> 2u][n & 3u]);"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 136u + n] = f16(v * Sb[n >> 2u][n & 3u]);"
     };
     // Rows 4-aligned in the layout each operand has.
     let a_aligned = if ta {
@@ -1351,17 +1357,37 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // them: `fetch` into registers `ra[j]` / `rb[j]`, `put` from them.
     let (a_fetch4, a_put4) = if ta {
         ("ra[j] = load_a4(a_off + (kb + e4 / 32u) * M + m0 + (e4 % 32u) * 4u);",
-         "let k = e4 / 32u; let m4 = (e4 % 32u) * 4u; let v = ra[j] * Sa[m4 >> 2u]; As[m4 * 32u + k] = f16(v.x); As[(m4 + 1u) * 32u + k] = f16(v.y); As[(m4 + 2u) * 32u + k] = f16(v.z); As[(m4 + 3u) * 32u + k] = f16(v.w);")
+         "let m4 = (e4 % 32u) * 4u; let r = (e4 / 32u) * 136u + m4; let v = ra[j] * Sa[m4 >> 2u]; As[r] = f16(v.x); As[r + 1u] = f16(v.y); As[r + 2u] = f16(v.z); As[r + 3u] = f16(v.w);")
     } else {
         ("ra[j] = load_a4(a_off + (m0 + e4 / 8u) * K + kb + (e4 % 8u) * 4u);",
-         "let r = (e4 / 8u) * 32u + (e4 % 8u) * 4u; let m = e4 / 8u; let v = ra[j] * Sa[m >> 2u][m & 3u]; As[r] = f16(v.x); As[r + 1u] = f16(v.y); As[r + 2u] = f16(v.z); As[r + 3u] = f16(v.w);")
+         "let r = (e4 / 8u) * 40u + (e4 % 8u) * 4u; let m = e4 / 8u; let v = ra[j] * Sa[m >> 2u][m & 3u]; As[r] = f16(v.x); As[r + 1u] = f16(v.y); As[r + 2u] = f16(v.z); As[r + 3u] = f16(v.w);")
     };
     let (b_fetch4, b_put4) = if tb {
         ("rb[j] = load_b4(b_off + (n0 + e4 / 8u) * K + kb + (e4 % 8u) * 4u);",
-         "let n = e4 / 8u; let k4 = (e4 % 8u) * 4u; let v = rb[j] * Sb[n >> 2u][n & 3u]; Bs[k4 * 128u + n] = f16(v.x); Bs[(k4 + 1u) * 128u + n] = f16(v.y); Bs[(k4 + 2u) * 128u + n] = f16(v.z); Bs[(k4 + 3u) * 128u + n] = f16(v.w);")
+         "let n = e4 / 8u; let r = n * 40u + (e4 % 8u) * 4u; let v = rb[j] * Sb[n >> 2u][n & 3u]; Bs[r] = f16(v.x); Bs[r + 1u] = f16(v.y); Bs[r + 2u] = f16(v.z); Bs[r + 3u] = f16(v.w);")
     } else {
         ("rb[j] = load_b4(b_off + (kb + e4 / 32u) * N + n0 + (e4 % 32u) * 4u);",
-         "let n4 = (e4 % 32u) * 4u; let r = (e4 / 32u) * 128u + n4; let v = rb[j] * Sb[n4 >> 2u]; Bs[r] = f16(v.x); Bs[r + 1u] = f16(v.y); Bs[r + 2u] = f16(v.z); Bs[r + 3u] = f16(v.w);")
+         "let n4 = (e4 % 32u) * 4u; let r = (e4 / 32u) * 136u + n4; let v = rb[j] * Sb[n4 >> 2u]; Bs[r] = f16(v.x); Bs[r + 1u] = f16(v.y); Bs[r + 2u] = f16(v.z); Bs[r + 3u] = f16(v.w);")
+    };
+    // Each slab sits in workgroup memory the way its operand sits in
+    // memory, so that staging it writes runs of consecutive f16s (writing
+    // across the rows, two bytes at a time, cost more than the MMAs); the
+    // fragments are loaded row- or column-major to match. A row is padded
+    // (32 + 8, 128 + 8) so the 16 rows of a fragment are off each other's
+    // banks.
+    let a_frag = |i: usize| {
+        if ta {
+            format!("                let a{i} = coopLoad<coop_mat16x16<f16, A>>(&As[kk * 136u + r0 + {}u], 136u);\n", 16 * i)
+        } else {
+            format!("                let a{i} = coopLoadT<coop_mat16x16<f16, A>>(&As[(r0 + {}u) * 40u + kk], 40u);\n", 16 * i)
+        }
+    };
+    let b_frag = |j: usize| {
+        if tb {
+            format!("                let b{j} = coopLoad<coop_mat16x16<f16, B>>(&Bs[(c0 + {}u) * 40u + kk], 40u);\n", 16 * j)
+        } else {
+            format!("                let b{j} = coopLoadT<coop_mat16x16<f16, B>>(&Bs[kk * 136u + c0 + {}u], 136u);\n", 16 * j)
+        }
     };
     // One subgroup's share: `rows` × `cols` matrices of 16 × 16 at (r0, c0).
     let share = |rows: usize, cols: usize| -> String {
@@ -1376,10 +1402,10 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
             m += "            workgroupBarrier();\n";
             m += "            for (var kk = 0u; kk < 32u; kk = kk + 16u) {\n";
             for i in 0..rows {
-                m += &format!("                let a{i} = coopLoadT<coop_mat16x16<f16, A>>(&As[(r0 + {}u) * 32u + kk], 32u);\n", 16 * i);
+                m += &a_frag(i);
             }
             for j in 0..cols {
-                m += &format!("                let b{j} = coopLoadT<coop_mat16x16<f16, B>>(&Bs[kk * 128u + c0 + {}u], 128u);\n", 16 * j);
+                m += &b_frag(j);
             }
             for i in 0..rows {
                 for j in 0..cols {
@@ -1420,8 +1446,8 @@ pub fn matmul_coop(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
         t
     };
     let body = format!(
-        "var<workgroup> As: array<f16, 4096>;
-var<workgroup> Bs: array<f16, 4096>;
+        "var<workgroup> As: array<f16, 5120>;
+var<workgroup> Bs: array<f16, 5120>;
 var<workgroup> Cs: array<f32, 2048>;
 var<workgroup> Sa: array<vec4<f32>, 32>;
 var<workgroup> Sb: array<vec4<f32>, 32>;

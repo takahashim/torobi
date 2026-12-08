@@ -1714,10 +1714,56 @@ GEMM の後の内訳(gpu trace、Qwen f32 LoRA): matmul 約 65 %、elementwise 1
 帯域(80 GB/s 前後)で律速していて、減らすには Prim 列の融合が要る。ModernBERT では elementwise が
 4 割を超え、こちらの方が大きい。
 
+### 2026-12-09 LoRA の細い GEMM を、K を分けて
+
+rank 8 の積(`[1024, 896] @ [896, 8]` と、A・B の勾配の `[896, 1024] @ [1024, 8]`、`[8, 1024] @ [1024, 896]`)は
+64 × 64 の kernel に回り、tile が 14〜16 個しか立たず、1 つの tile が K を 1 本で足していた。合わせて
+step の 4.5 %、0.03 TFLOPS。tiled kernel の split-K を 64 × 64 の kernel にも入れ、tile が少ない時は
+1 部品 64 k 以上で約 192 workgroup になるまで K を分ける(`fill_parts`)。部品の C は同じ列の reduce で足す。
+
+gpu trace(Qwen f32 LoRA、3 step): 細い積 343 → 162 ms、増えた reduce は 5 ms。10 step: Qwen 8 × 128
+16.6 → 16.2 s、4 × 96 6.63 → 6.39 s、ModernBERT は変わらない(6.78 / 6.77 s)。目標を 512 や 1024 workgroup
+にしても変わらない(K = 896 では 64 k の下限で 14 部品が上限)。残りの 1 回 0.24 ms は 15 GB/s で、専用の
+kernel なら 4 分の 1 ほどになるが、step の 1.6 % なので止めた。
+
+足す順が変わるので結果はビット一致ではない。op_parity の 3 batch で LoRA の lora_B 勾配の f64 からの距離は
+中央値 3.20e-6(PyTorch f32 は 6.63e-6、中央値の比 0.52)。b1 の最悪 3.26e-5(layers.7 q_proj)は変更前も
+同じ値。
+
+### 2026-12-09 行列コアの GEMM: slab を operand の並びのまま置く
+
+bf16 の LoRA step では行列コアの GEMM が 2.3 TFLOPS 前後(f16 の上限 16 TFLOPS 級の 14 %)で、f32 が速く
+なった後は bf16 の 1.42 s と f32 の 1.62 s がほぼ並んでいた。`line_scales` は 1.5 % で、時間は kernel の中。
+
+- slab の 1 行を 32 → 40 f16、128 → 136 f16 にずらした。16 × 16 の断片の 16 行が同じ bank に寄らない。
+- slab を workgroup memory に、operand がメモリにある並びのまま置く(A が転置なら `[k][m]`、B が転置なら
+  `[n][k]`)。置く時の f16 の書き込みが連続になり、断片は row-major / column-major を layout ごとに選んで
+  読む。B を常に `[n][k]` にする(断片の読みを連続にする)版も試したが、NN と TN が遅くなった: 効いていた
+  のは断片の読みより、行をまたいで 2 バイトずつ書く方だった。
+
+GEMM bench(`TOROBI_WGPU_GEMM=coop`、f32 の operand を行列コアに。前 → 後):
+
+| 形(M × K × N) | NN | TN | NT |
+| --- | --- | --- | --- |
+| 2048 × 896 × 4864 | 2.36 → 2.54 TFLOPS | 1.91 → 3.16 | 2.39 → 2.88 |
+| 1024 × 896 × 151936 | 2.24 → 2.57 | 1.93 → 3.26 | 2.37 → 2.97 |
+| 512 × 896 × 896 | 0.64 → 0.90 | 0.49 → 1.07 | 0.60 → 0.95 |
+
+積の算術は変わらないので結果はビット一致(bf16 の Qwen 8 × 128、10 step の勾配と損失)。10 step: 14.21 → 11.6 s。
+
+### 2026-12-09 f32 の GEMM の register: 二段の和の値段
+
+f32 の tiled kernel は VGPR 168 本(spill なし)。二段の和の部分和 `p` が 64 本。測るために一時的に 1 本の鎖に
+戻すと 104 本になり、GEMM bench は 5〜15 % 速い(TN 2048 × 896 × 4864: 2.31 → 2.60 TFLOPS)。step では
+5 % 前後に当たる。二段のまま register を減らすには thread の受け持ちを 8 × 4 にする書き直しが要るが、1 k の
+LDS の読みが FMA あたり 1.5 倍になり、差し引きは読めない。上限(FMA を 1 つずつ出して 4 TFLOPS)までの残りは
+dual issue など WGSL から触りにくいところにあると見て、ここで止めた。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
-- **速さ。** 学習 1 step は 780M で約 1.6 s(f32、2026-12-09 の GEMM の後)、Mac の MLX は 1.4 s。
-  f32 の GEMM は 1.9〜2.3 TFLOPS で上限の 3 割ほど。elementwise は帯域で律速していて、減らすには
-  Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。行列コアの GEMM(bf16)は手を付けていない。
+- **速さ。** 学習 1 step は 780M で約 1.6 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は
+  1.9〜2.3 TFLOPS(FMA を 1 つずつ出す上限 4 TFLOPS の半分ほど)で、残りは register(168 本、二段の和で
+  64 本)。行列コアは 2.5〜3.3 TFLOPS で f16 の上限の 2 割。elementwise は帯域で律速していて、減らすには
+  Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。
 - **NVIDIA の Vulkan** は一度も測っていない。
 - rpeft-torobi の Linux 向け patch と、rpeft に `:vulkan` を足す提案(`notes/`)は出していない。

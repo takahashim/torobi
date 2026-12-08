@@ -1265,12 +1265,21 @@ mod tests {
     /// boundaries, a K that is not a multiple of 16 (the scalar loads) and
     /// one that is (the vector loads of a full 128 × 128 tile), every
     /// layout, and a batch that is not folded, so `wg.z` carries both the
-    /// part and the batch entry. Against the host in f64.
+    /// part and the batch entry. The thin products of a LoRA go to the
+    /// 64 × 64 kernel and are split to fill the device (`fill_parts`), K
+    /// short as it is. Against the host in f64.
     #[test]
     fn a_long_k_is_split_and_every_part_lands() {
         let b = backend();
         let mut rng = Lcg(20_261_207);
-        for (batch, m, k, n) in [(1usize, 70usize, 20_001usize, 65usize), (1, 128, 12_288, 128), (2, 64, 9_000, 72)] {
+        for (batch, m, k, n) in [
+            (1usize, 70usize, 20_001usize, 65usize),
+            (1, 128, 12_288, 128),
+            (2, 64, 9_000, 72),
+            (1, 1024, 896, 8),
+            (1, 8, 1_000, 900),
+            (2, 8, 130, 128),
+        ] {
             let a = rng.f32s(batch * m * k, 1.0);
             let w = rng.f32s(batch * k * n, 1.0);
             let mut want = vec![0f64; batch * m * n];

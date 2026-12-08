@@ -8,6 +8,11 @@ What changed, for somebody deciding whether to upgrade.
   1.9-2.3 TFLOPS on a Radeon 780M at the training shapes), with the same
   results bit for bit: a Qwen2.5-0.5B f32 LoRA step goes from about 2.4 s
   to 1.6 s, a ModernBERT full fine-tune step from 0.9 s to 0.7 s.
+- The matrix-core GEMM (bf16) stages its slabs as the operands lie in
+  memory, with padded rows: 10-70 % faster by shape, results unchanged
+  bit for bit. A bf16 Qwen2.5-0.5B LoRA step goes from 1.4 s to 1.2 s.
+- A LoRA's thin products (rank 8 against a thousand rows) split their K
+  to fill the device: about 3 % off an f32 LoRA step.
 
 ## 0.2.0 - 2026-12-07
 
