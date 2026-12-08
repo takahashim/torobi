@@ -4,6 +4,11 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- The wgpu backend's f32 GEMM is about 1.6 times as fast (1.2-1.3 to
+  1.9-2.3 TFLOPS on a Radeon 780M at the training shapes), with the same
+  results bit for bit: a Qwen2.5-0.5B f32 LoRA step goes from about 2.4 s
+  to 1.6 s, a ModernBERT full fine-tune step from 0.9 s to 0.7 s.
+
 ## 0.2.0 - 2026-12-07
 
 - **Linux computes on Vulkan, through the engine's own wgpu backend.**
