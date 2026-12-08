@@ -1012,20 +1012,23 @@ pub fn rms_norm(x: Dtype, w: Dtype) -> Result<String> {
 // --- matmul ---
 
 /// `C[b] = A[b] @ B[b]` in f32 with 64 × 64 tiles, each thread a 4 × 4
-/// block. `meta = [M, N, K, ta, tb, batch, a_off[batch]..., b_off[batch]...]`;
-/// a transposed operand is read as stored and indexed the other way.
-/// Dispatched as `(ceil(N / 64), ceil(M / 64), batch)`.
+/// block. `meta = [M, N, K, ta, tb, batch, a_off[batch]..., b_off[batch]...,
+/// chunk]`; a transposed operand is read as stored and indexed the other
+/// way. Dispatched as `(ceil(N / 64), ceil(M / 64), parts × batch)`: as in
+/// [`matmul_tiled`], part `s` sums k in `[s · chunk, (s + 1) · chunk)`
+/// into its own C, which is how a thin product (a LoRA's rank 8 against a
+/// thousand rows) gets enough workgroups to fill the device.
 pub fn matmul(a: Dtype, b: Dtype) -> Result<String> {
     let body = format!(
         "var<workgroup> As: array<f32, 1024>;
 var<workgroup> Bs: array<f32, 1024>;
-fn a_at(off: u32, m: u32, k: u32, M: u32, K: u32, ta: u32) -> f32 {{
-    if (m >= M || k >= K) {{ return 0.0; }}
+fn a_at(off: u32, m: u32, k: u32, M: u32, K: u32, ta: u32, kend: u32) -> f32 {{
+    if (m >= M || k >= kend) {{ return 0.0; }}
     if (ta != 0u) {{ return load_a(off + k * M + m); }}
     return load_a(off + m * K + k);
 }}
-fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
-    if (k >= K || n >= N) {{ return 0.0; }}
+fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32, kend: u32) -> f32 {{
+    if (k >= kend || n >= N) {{ return 0.0; }}
     if (tb != 0u) {{ return load_b(off + n * K + k); }}
     return load_b(off + k * N + n);
 }}
@@ -1035,7 +1038,10 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
     let ta = mt[3];
     let tb = mt[4];
     let batch = mt[5];
-    let bi = wg.z;
+    let chunk = mt[6u + 2u * batch];
+    let bi = wg.z % batch;
+    let kbeg = (wg.z / batch) * chunk;
+    let kend = min(K, kbeg + chunk);
     let m0 = wg.y * 64u;
     let n0 = wg.x * 64u;
     let a_off = mt[6u + bi];
@@ -1044,11 +1050,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
     let tn = (li % 16u) * 4u;
     var acc: array<f32, 16>;
     for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = 0.0; }}
-    for (var kb = 0u; kb < K; kb = kb + 16u) {{
+    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
         for (var j = 0u; j < 4u; j = j + 1u) {{
             let e = li * 4u + j;
-            As[e] = a_at(a_off, m0 + e / 16u, kb + e % 16u, M, K, ta);
-            Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb);
+            As[e] = a_at(a_off, m0 + e / 16u, kb + e % 16u, M, K, ta, kend);
+            Bs[e] = b_at(b_off, kb + e / 64u, n0 + e % 64u, K, N, tb, kend);
         }}
         workgroupBarrier();
         // A slab's products are summed apart and then added to `acc`, as
@@ -1072,7 +1078,7 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
         for (var i = 0u; i < 16u; i = i + 1u) {{ acc[i] = acc[i] + p[i]; }}
         workgroupBarrier();
     }}
-    let c_off = bi * M * N;
+    let c_off = wg.z * M * N;
     for (var i = 0u; i < 4u; i = i + 1u) {{
         let m = m0 + tm + i;
         if (m < M) {{

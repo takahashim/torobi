@@ -1714,6 +1714,22 @@ GEMM の後の内訳(gpu trace、Qwen f32 LoRA): matmul 約 65 %、elementwise 1
 帯域(80 GB/s 前後)で律速していて、減らすには Prim 列の融合が要る。ModernBERT では elementwise が
 4 割を超え、こちらの方が大きい。
 
+### 2026-12-09 LoRA の細い GEMM を、K を分けて
+
+rank 8 の積(`[1024, 896] @ [896, 8]` と、A・B の勾配の `[896, 1024] @ [1024, 8]`、`[8, 1024] @ [1024, 896]`)は
+64 × 64 の kernel に回り、tile が 14〜16 個しか立たず、1 つの tile が K を 1 本で足していた。合わせて
+step の 4.5 %、0.03 TFLOPS。tiled kernel の split-K を 64 × 64 の kernel にも入れ、tile が少ない時は
+1 部品 64 k 以上で約 192 workgroup になるまで K を分ける(`fill_parts`)。部品の C は同じ列の reduce で足す。
+
+gpu trace(Qwen f32 LoRA、3 step): 細い積 343 → 162 ms、増えた reduce は 5 ms。10 step: Qwen 8 × 128
+16.6 → 16.2 s、4 × 96 6.63 → 6.39 s、ModernBERT は変わらない(6.78 / 6.77 s)。目標を 512 や 1024 workgroup
+にしても変わらない(K = 896 では 64 k の下限で 14 部品が上限)。残りの 1 回 0.24 ms は 15 GB/s で、専用の
+kernel なら 4 分の 1 ほどになるが、step の 1.6 % なので止めた。
+
+足す順が変わるので結果はビット一致ではない。op_parity の 3 batch で LoRA の lora_B 勾配の f64 からの距離は
+中央値 3.20e-6(PyTorch f32 は 6.63e-6、中央値の比 0.52)。b1 の最悪 3.26e-5(layers.7 q_proj)は変更前も
+同じ値。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
 - **速さ。** 学習 1 step は 780M で約 1.6 s(f32、2026-12-09 の GEMM の後)、Mac の MLX は 1.4 s。
