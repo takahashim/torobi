@@ -1683,7 +1683,7 @@ op ごとの比較では、順伝播・逆伝播とも全段で PyTorch より f
 ### 残っていること(2026-12-09)
 
 - **速さ。** 学習 1 step は 780M で約 2.4 s(f32)、Mac の MLX は 1.4 s。行列コアの GEMM は
-  780M の f16 の上限の 15 % ほどで、残りは slab の load(Phase 5)。reduce / softmax /
-  cross-entropy の和は GEMM と同じく二段にできる(短い列で 2〜5 倍、2026-12-06 rpeft の節)。
+  780M の f16 の上限の 15 % ほどで、残りは slab の load(Phase 5)。elementwise は帯域で
+  律速していて、減らすには Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。
 - **NVIDIA の Vulkan** は一度も測っていない。
 - rpeft-torobi の Linux 向け patch と、rpeft に `:vulkan` を足す提案(`notes/`)は出していない。
