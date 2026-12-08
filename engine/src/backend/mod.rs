@@ -360,6 +360,15 @@ pub enum Prim {
     /// 600 MB each for Qwen2.5 at 1024 tokens), which is most of what a
     /// step's memory grows with the sequence by.
     CrossEntropyBackward,
+    /// `[x, y]`: `x · sigmoid(x) · y` in one pass, rounded as the three
+    /// prims would round it (`op::Op::SiluMul`). f32 only, and only on a
+    /// backend that says `FUSES_SILU_MUL`.
+    SiluMul,
+    /// `[x, y, g]`: the gradient of `SiluMul` by `x`, `g y s + g y x s (1 − s)`
+    /// rounded step by step as the rules of the three prims compute it.
+    SiluMulGradX,
+    /// `[x, g]`: the gradient of `SiluMul` by `y`, `g · x · sigmoid(x)`.
+    SiluMulGradY,
 
     // --- randomness: the key is a value like any other ---
     /// `[key]`: one half of a key split in two, `0` or `1`.
@@ -407,6 +416,11 @@ pub trait Backend: Clone + Send + Sync + 'static {
 
     /// What `build_info` calls this backend.
     const NAME: &'static str;
+
+    /// Whether the plan should make `Prim::SiluMul` of SwiGLU's three ops
+    /// (`op::Program::fuse_silu_mul`): a backend that runs each prim as its
+    /// own pass over memory gains, one that fuses for itself need not.
+    const FUSES_SILU_MUL: bool = false;
 
     /// The process's backend, made or found.
     fn open() -> Result<Self>;

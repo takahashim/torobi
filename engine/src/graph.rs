@@ -96,7 +96,7 @@ pub fn digest(graph_json: &str) -> String {
     format!("{:x}", Sha256::digest(graph_json.as_bytes()))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ref {
     Input(usize),
     Node(usize),

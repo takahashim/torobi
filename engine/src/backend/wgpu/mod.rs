@@ -253,6 +253,7 @@ impl Backend for Wgpu {
     type Value = Val;
 
     const NAME: &'static str = "wgpu";
+    const FUSES_SILU_MUL: bool = true;
 
     fn open() -> Result<Self> {
         Ok(Wgpu(gpu()?))
@@ -1258,6 +1259,46 @@ mod tests {
             let want_t = (row[t] as f64 - m).exp() / z - 1.0;
             let e_t = ((dl[r * v + t] as f64 - want_t) / want_t).abs();
             assert!(e_t < 1e-5, "row {r}: p - 1 at the target off by {e_t:.2e}");
+        }
+    }
+
+    /// The fused SwiGLU (`Prim::SiluMul` and its two gradients) rounds as
+    /// the prims it stands for and their rules round, bit for bit: that is
+    /// what lets the plan make it without a graph meaning anything else.
+    /// Over the range sigmoid saturates in and past it (±88, ±104, ±inf),
+    /// and zeros of both signs.
+    #[test]
+    fn the_fused_swiglu_rounds_as_its_prims() {
+        let b = backend();
+        let mut rng = Lcg(20_261_209);
+        let n = 4099;
+        let mut x = rng.f32s(n, 12.0);
+        let specials = [0.0, -0.0, 88.8, -88.8, 104.0, -104.0, 30.0, -30.0, 1e-30, -1e-30, f32::INFINITY, f32::NEG_INFINITY];
+        x[..specials.len()].copy_from_slice(&specials);
+        let (x, y, g) = (f32s(&x, &[n as i32]), f32s(&rng.f32s(n, 3.0), &[n as i32]), f32s(&rng.f32s(n, 1.0), &[n as i32]));
+        let u = |p: Prim, v: &Val| b.run(&p, &[v]).unwrap();
+        let mul = |p: &Val, q: &Val| b.run(&Prim::Mul, &[p, q]).unwrap();
+        // The three ops, and the rules of autodiff.rs (Mul's, and Sigmoid's
+        // g (s (-(s - 1)))), with x's two contributions added.
+        let s = u(Prim::Sigmoid, &x);
+        let a = mul(&x, &s);
+        let z = mul(&a, &y);
+        let da = mul(&g, &y);
+        let dy = mul(&g, &a);
+        let om = u(Prim::Neg, &u(Prim::AddScalar(-1.0), &s));
+        let dx = b.run(&Prim::Add, &[&mul(&da, &s), &mul(&mul(&da, &x), &mul(&s, &om))]).unwrap();
+        let fused = [
+            ("forward", b.run(&Prim::SiluMul, &[&x, &y]).unwrap(), z),
+            ("by x", b.run(&Prim::SiluMulGradX, &[&x, &y, &g]).unwrap(), dx),
+            ("by y", b.run(&Prim::SiluMulGradY, &[&x, &g]).unwrap(), dy),
+        ];
+        for (what, got, want) in fused {
+            for (i, (p, q)) in read(&got).iter().zip(read(&want)).enumerate() {
+                assert!(
+                    p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()),
+                    "{what}: element {i}: {p:e} where the prims give {q:e}"
+                );
+            }
         }
     }
 

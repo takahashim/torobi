@@ -13,6 +13,12 @@ What changed, for somebody deciding whether to upgrade.
   bit for bit. A bf16 Qwen2.5-0.5B LoRA step goes from 1.4 s to 1.2 s.
 - A LoRA's thin products (rank 8 against a thousand rows) split their K
   to fill the device: about 3 % off an f32 LoRA step.
+- On the wgpu backend an f32 SwiGLU (`x * sigmoid(x) * y`, as
+  `Models::Llama` writes it) runs as one pass forward and two back,
+  rounded as the three ops would round, so the numbers are the same bit
+  for bit: 8 % off a Qwen2.5-0.5B f32 LoRA step (now about 1.5 s), and
+  0.9 GiB off its peak. `TOROBI_FUSE=0` turns it off. The graph and its
+  vocabulary are unchanged.
 
 ## 0.2.0 - 2026-12-07
 

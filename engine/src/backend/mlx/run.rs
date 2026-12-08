@@ -227,6 +227,12 @@ pub(super) fn apply(prim: &Prim, ins: &[&Array]) -> Result<Array> {
             )?
         }
 
+        // MLX fuses what it computes lazily, and the plan makes these only
+        // for a backend that asks (`Backend::FUSES_SILU_MUL`).
+        Prim::SiluMul | Prim::SiluMulGradX | Prim::SiluMulGradY => {
+            anyhow::bail!("{prim:?} is the wgpu backend's; MLX is given the ops it stands for")
+        }
+
         Prim::PartKey(n) => super::mlxc::random::part(ins[0], *n as i32)?,
         Prim::SplitKey(which) => {
             let (first, second) = super::mlxc::random::split(ins[0], 2)?;

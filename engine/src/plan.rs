@@ -159,6 +159,13 @@ pub struct Plan {
     pub packed: BTreeMap<usize, Packed>,
 }
 
+/// `TOROBI_FUSE=0` runs every op as the graph spells it, for holding a
+/// fusion to what it replaces.
+fn fusing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOROBI_FUSE").ok().as_deref() != Some("0"))
+}
+
 impl Plan {
     /// Reads a GraphConfig and its initial parameters, returning the plan
     /// and the parameters in the order the plan names them.
@@ -197,7 +204,15 @@ impl Plan {
         seed: u64,
         budget: usize,
     ) -> Result<(Self, Vec<B::Value>)> {
-        let plan = Self::resolve(graph_json)?;
+        let mut plan = Self::resolve(graph_json)?;
+        if B::FUSES_SILU_MUL && fusing() {
+            for model in &mut plan.models {
+                model.program.fuse_silu_mul();
+            }
+            if let Some(objective) = &mut plan.objective {
+                objective.fuse_silu_mul();
+            }
+        }
         let mut source = Source::read(b, weights)?;
         source.seed(b, seed)?;
         // `materialize` consumes the source: a file's arrays are lazy

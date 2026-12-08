@@ -1759,9 +1759,40 @@ f32 の tiled kernel は VGPR 168 本(spill なし)。二段の和の部分和 `
 LDS の読みが FMA あたり 1.5 倍になり、差し引きは読めない。上限(FMA を 1 つずつ出して 4 TFLOPS)までの残りは
 dual issue など WGSL から触りにくいところにあると見て、ここで止めた。
 
+### 2026-12-09 SwiGLU を engine の中で 1 pass に
+
+GEMM の後の f32 LoRA step では elementwise が 2 割で、その 6 割が MLP の中間層(8 × 128 × 4864)の
+SwiGLU だった: 順に sigmoid・積・積の 3 pass、逆に積と sigmoid の規則で 8 pass ほど、どれも 20 MB を
+読み書きする。`Models::Llama#mlp` は「SiLU は 2 つの op で、何も融合しない」と書いていて、記述は
+そのままにした。
+
+- engine の `Op::SiluMul`(語彙には無い内部の op)。plan が開く時、backend が `FUSES_SILU_MUL` なら
+  `mul(mul(x, sigmoid(x)), y)` を(積の向きはどちらでも)これにする(`Program::fuse_silu_mul`)。
+  中の 2 node が他から読まれず、名前が無く(tap が読めるものは残す)、全部 f32 の時だけ。bf16 は
+  prim が 1 段ごとに bf16 に丸めるので対象外。
+- prim は 3 つ: 順(`SiluMul`)、x による勾配(`SiluMulGradX`)、y による勾配(`SiluMulGradY`)。
+  各段を、3 つの prim と autodiff の規則(Mul の、Sigmoid の `g (s (−(s − 1)))`)が丸める通りに
+  f32 で丸める。中間値は `kept_f32`(見えない 0 との xor)を通す: 無いと積と和が fma に縮約され、
+  テストが 1 ulp の差で落ちる(確かめた)。sigmoid は `Prim::Sigmoid` と同じ関数(`sigmoid_f32`)。
+- MLX は対象外(遅延評価で自分で融合する)。`TOROBI_FUSE=0` で切れる。
+
+テスト: 融合した 3 つの prim が、分解した prim の列と全要素でビット一致(±88、±104、±inf、±0 を含む、
+RADV と lavapipe)。書き換えは名前付き・2 か所から読まれる・bf16 を残す。
+
+結果(Qwen f32 LoRA、`TOROBI_FUSE=0` と既定を同じ GPU 状態で交互に 2 回ずつ):
+
+| | 融合なし | 融合 |
+| --- | --- | --- |
+| 10 step、8 × 128 | 16.13 / 16.2 s | 14.76 / 14.76 s |
+| 10 step、4 × 96(実 batch) | 6.38 / 6.39 s | 5.86 / 5.86 s |
+| step のピーク | 5.89 GiB | 5.00 GiB |
+
+勾配と 10 step の損失の列はビット一致。ピークが下がるのは、x と y だけを残し、sigmoid と内側の積を
+持たなくなるから。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
-- **速さ。** 学習 1 step は 780M で約 1.6 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は
+- **速さ。** 学習 1 step は 780M で約 1.5 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は
   1.9〜2.3 TFLOPS(FMA を 1 つずつ出す上限 4 TFLOPS の半分ほど)で、残りは register(168 本、二段の和で
   64 本)。行列コアは 2.5〜3.3 TFLOPS で f16 の上限の 2 割。elementwise は帯域で律速していて、減らすには
   Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。

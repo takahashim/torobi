@@ -343,7 +343,10 @@ module Torobi
 
         # SwiGLU: one projection gated by another, through SiLU, then back
         # down. SiLU is `x * sigmoid(x)`, which is two ops here rather than
-        # one; it is what the name means, and nothing is fused away.
+        # one; it is what the name means, and nothing is fused away. (The
+        # wgpu engine runs the three ops as one pass when it can, rounding
+        # each step as they would, so the numbers are these ops' to the bit:
+        # `Op::SiluMul` in engine/src/op.rs.)
         def mlp(x)
           scope "mlp" do
             gate = linear(x, @config.intermediate_size, name: "gate_proj", bias: false)

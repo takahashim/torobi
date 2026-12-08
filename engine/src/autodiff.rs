@@ -341,7 +341,7 @@ fn reads(op: &Op, inputs: usize) -> (Vec<bool>, bool) {
     match op {
         Op::Parameter(_) | Op::StopGradient => (none, false),
         Op::Add | Op::Sub => (none, false),
-        Op::Mul => (all, false),
+        Op::Mul | Op::SiluMul => (all, false),
         Op::Div => (only(&[1]), true),
         Op::AddScalar(_) | Op::SubScalar(_) | Op::MulScalar(_) | Op::DivScalar(_) => (none, false),
         Op::RdivScalar(_) => (all, true),
@@ -612,6 +612,11 @@ fn vjp<B: Backend>(
         Op::Mul => {
             put!(0, b.sum_to_shape(&b.mul(g, x[1].value()?)?, x[0].shape()));
             put!(1, b.sum_to_shape(&b.mul(g, x[0].value()?)?, x[1].shape()));
+        }
+        Op::SiluMul => {
+            let (xv, yv) = (x[0].value()?, x[1].value()?);
+            put!(0, b.sum_to_shape(&b.run(&Prim::SiluMulGradX, &[xv, yv, g])?, x[0].shape()));
+            put!(1, b.sum_to_shape(&b.run(&Prim::SiluMulGradY, &[xv, g])?, x[1].shape()));
         }
         Op::Div => {
             put!(0, b.sum_to_shape(&b.div(g, x[1].value()?)?, x[0].shape()));
