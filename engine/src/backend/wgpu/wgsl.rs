@@ -1098,7 +1098,11 @@ fn b_at(off: u32, k: u32, n: u32, K: u32, N: u32, tb: u32) -> f32 {{
 /// the same `meta` as [`matmul`]. Four variants, cached by name.
 ///
 /// Why this shape: the 64 × 64 / 4 × 4 kernel is bound by its shared-memory
-/// reads (8 per 16 FMAs); here 16 reads feed 64 FMAs. The inner product is
+/// reads (8 per 16 FMAs); here four vec4 reads feed 64 FMAs. A thread's 8
+/// rows and 8 columns are two runs of 4, 64 apart, so that the threads of
+/// a wave read consecutive vec4s; a slab row is 33 vec4s, not 32, so that
+/// a transposing store spreads over the banks. The next slab is fetched
+/// into registers while this one is multiplied. The inner product is
 /// written out unrolled with named accumulators: an `array<f32, 64>`
 /// indexed in a loop went to scratch memory on RADV and ran six times
 /// slower than the kernel it was to replace. Loads from global memory are
@@ -1109,26 +1113,38 @@ pub fn matmul_tiled(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
     // `li` fetches in pass `j`: `e = li + 256 j`, split so that `e`'s fast
     // index runs along the operand's contiguous dimension.
     let a_load = if ta {
-        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 128u + m] = v;"
+        "let k = e / 128u; let m = e % 128u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (kb + k) * M + m0 + m); } As[k * 33u + m / 4u][m % 4u] = v;"
     } else {
-        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 128u + m] = v;"
+        "let m = e / 16u; let k = e % 16u; var v = 0.0; if (m0 + m < M && kb + k < kend) { v = load_a(a_off + (m0 + m) * K + kb + k); } As[k * 33u + m / 4u][m % 4u] = v;"
     };
     let b_load = if tb {
-        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 128u + n] = v;"
+        "let n = e / 16u; let k = e % 16u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (n0 + n) * K + kb + k); } Bs[k * 33u + n / 4u][n % 4u] = v;"
     } else {
-        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 128u + n] = v;"
+        "let k = e / 128u; let n = e % 128u; var v = 0.0; if (n0 + n < N && kb + k < kend) { v = load_b(b_off + (kb + k) * N + n0 + n); } Bs[k * 33u + n / 4u][n % 4u] = v;"
     };
     // The unchecked vector loads of an interior tile: 512 vec4s per slab,
-    // two per thread (`e4 = li + 256 j`).
-    let a_load4 = if ta {
-        "let k = e4 / 32u; let m4 = (e4 % 32u) * 4u; let v = load_a4(a_off + (kb + k) * M + m0 + m4); let r = k * 128u + m4; As[r] = v.x; As[r + 1u] = v.y; As[r + 2u] = v.z; As[r + 3u] = v.w;"
+    // two per thread (`e4 = li + 256 j`), fetched a slab ahead into
+    // registers (`fetch`, for slab `kn`) and put in workgroup memory when
+    // the slab before is done with (`put`).
+    let a_fetch = if ta {
+        "{ let k = e4 / 32u; let m4 = (e4 % 32u) * 4u; ra[j] = load_a4(a_off + (kn + k) * M + m0 + m4); }"
     } else {
-        "let m = e4 / 4u; let k4 = (e4 % 4u) * 4u; let v = load_a4(a_off + (m0 + m) * K + kb + k4); As[k4 * 128u + m] = v.x; As[(k4 + 1u) * 128u + m] = v.y; As[(k4 + 2u) * 128u + m] = v.z; As[(k4 + 3u) * 128u + m] = v.w;"
+        "{ let m = e4 / 4u; let k4 = (e4 % 4u) * 4u; ra[j] = load_a4(a_off + (m0 + m) * K + kn + k4); }"
     };
-    let b_load4 = if tb {
-        "let n = e4 / 4u; let k4 = (e4 % 4u) * 4u; let v = load_b4(b_off + (n0 + n) * K + kb + k4); Bs[k4 * 128u + n] = v.x; Bs[(k4 + 1u) * 128u + n] = v.y; Bs[(k4 + 2u) * 128u + n] = v.z; Bs[(k4 + 3u) * 128u + n] = v.w;"
+    let a_put = if ta {
+        "{ let v = ra[j]; As[e4 + e4 / 32u] = v; }"
     } else {
-        "let k = e4 / 32u; let n4 = (e4 % 32u) * 4u; let v = load_b4(b_off + (kb + k) * N + n0 + n4); let r = k * 128u + n4; Bs[r] = v.x; Bs[r + 1u] = v.y; Bs[r + 2u] = v.z; Bs[r + 3u] = v.w;"
+        "{ let v = ra[j]; let m = e4 / 4u; let r = (e4 % 4u) * 132u + m / 4u; let q = m % 4u; As[r][q] = v.x; As[r + 33u][q] = v.y; As[r + 66u][q] = v.z; As[r + 99u][q] = v.w; }"
+    };
+    let b_fetch = if tb {
+        "{ let n = e4 / 4u; let k4 = (e4 % 4u) * 4u; rb[j] = load_b4(b_off + (n0 + n) * K + kn + k4); }"
+    } else {
+        "{ let k = e4 / 32u; let n4 = (e4 % 32u) * 4u; rb[j] = load_b4(b_off + (kn + k) * N + n0 + n4); }"
+    };
+    let b_put = if tb {
+        "{ let v = rb[j]; let n = e4 / 4u; let r = (e4 % 4u) * 132u + n / 4u; let q = n % 4u; Bs[r][q] = v.x; Bs[r + 33u][q] = v.y; Bs[r + 66u][q] = v.z; Bs[r + 99u][q] = v.w; }"
+    } else {
+        "{ let v = rb[j]; Bs[e4 + e4 / 32u] = v; }"
     };
     let a_aligned = if ta { "(M % 4u == 0u)" } else { "(K % 4u == 0u)" };
     let b_aligned = if tb { "(K % 4u == 0u)" } else { "(N % 4u == 0u)" };
@@ -1147,24 +1163,30 @@ pub fn matmul_tiled(a: Dtype, b: Dtype, ta: bool, tb: bool) -> Result<String> {
         slab_start += &format!("        var p{i}: array<vec4<f32>, 2>;\n        p{i}[0] = vec4<f32>(0.0); p{i}[1] = vec4<f32>(0.0);\n");
         slab_end += &format!("        c{i}[0] = c{i}[0] + p{i}[0]; c{i}[1] = c{i}[1] + p{i}[1];\n");
     }
-    // One k: a column of 8 from A, a row of 8 from B (two vec4), 16 vec4 FMAs.
+    // One k: a thread's 8 rows of A and 8 columns of B are two runs of 4,
+    // 64 apart, read as vec4s; consecutive threads read consecutive vec4s
+    // of B, so the reads are free of bank conflicts (8 contiguous columns
+    // a thread put threads 8 words apart, an 8-way conflict on every read).
     let mut inner = String::new();
-    inner += "            let b0 = vec4<f32>(Bs[kr + tn], Bs[kr + tn + 1u], Bs[kr + tn + 2u], Bs[kr + tn + 3u]);\n";
-    inner += "            let b1 = vec4<f32>(Bs[kr + tn + 4u], Bs[kr + tn + 5u], Bs[kr + tn + 6u], Bs[kr + tn + 7u]);\n";
+    inner += "            let a0 = As[kr + ty]; let a1 = As[kr + 16u + ty];\n";
+    inner += "            let b0 = Bs[kr + tx]; let b1 = Bs[kr + 16u + tx];\n";
     for i in 0..8 {
-        inner += &format!("            let a{i} = As[kr + tm + {i}u];\n            p{i}[0] = fma(vec4<f32>(a{i}), b0, p{i}[0]); p{i}[1] = fma(vec4<f32>(a{i}), b1, p{i}[1]);\n");
+        let a = format!("a{}.{}", i / 4, ["x", "y", "z", "w"][i % 4]);
+        inner += &format!("            p{i}[0] = fma(vec4<f32>({a}), b0, p{i}[0]); p{i}[1] = fma(vec4<f32>({a}), b1, p{i}[1]);\n");
     }
     let mut store = String::new();
     for i in 0..8 {
-        store += &format!("    {{ let m = m0 + tm + {i}u; if (m < M) {{ let r = c_off + m * N;\n");
-        for j in 0..8 {
-            store += &format!("        if (n0 + tn + {j}u < N) {{ out[r + n0 + tn + {j}u] = bitcast<u32>(c{i}[{}][{}]); }}\n", j / 4, j % 4);
+        store += &format!("    {{ let m = m0 + {}u + ty * 4u + {}u; if (m < M) {{ let r = c_off + m * N;\n", 64 * (i / 4), i % 4);
+        for h in 0..2 {
+            for j in 0..4 {
+                store += &format!("        {{ let n = n0 + {}u + tx * 4u + {j}u; if (n < N) {{ out[r + n] = bitcast<u32>(c{i}[{h}][{j}]); }} }}\n", 64 * h);
+            }
         }
         store += "    } }\n";
     }
     let body = format!(
-        "var<workgroup> As: array<f32, 2048>;
-var<workgroup> Bs: array<f32, 2048>;
+        "var<workgroup> As: array<vec4<f32>, 528>;
+var<workgroup> Bs: array<vec4<f32>, 528>;
 {MAIN}    let M = mt[0];
     let N = mt[1];
     let K = mt[2];
@@ -1180,21 +1202,31 @@ var<workgroup> Bs: array<f32, 2048>;
     let n0 = wg.x * 128u;
     let a_off = mt[6u + bi];
     let b_off = mt[6u + batch + bi];
-    let tm = (li / 16u) * 8u;
-    let tn = (li % 16u) * 8u;
+    let ty = li / 16u;
+    let tx = li % 16u;
     // An interior tile of aligned operands takes the vector loads.
     let full = (m0 + 128u <= M) && (n0 + 128u <= N) && (K % 16u == 0u) && {a_aligned} && {b_aligned} && (a_off % 4u == 0u) && (b_off % 4u == 0u);
-{decl}    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
+{decl}    var ra: array<vec4<f32>, 2>;
+    var rb: array<vec4<f32>, 2>;
+    if (full && kbeg < kend) {{
+        let kn = kbeg;
+        for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch} {b_fetch} }}
+    }}
+    for (var kb = kbeg; kb < kend; kb = kb + 16u) {{
         if (full) {{
-            for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_load4} }}
-            for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {b_load4} }}
+            for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_put} {b_put} }}
         }} else {{
             for (var j = 0u; j < 8u; j = j + 1u) {{ let e = li + 256u * j; {a_load} }}
             for (var j = 0u; j < 8u; j = j + 1u) {{ let e = li + 256u * j; {b_load} }}
         }}
         workgroupBarrier();
+        // The next slab's loads, in flight while this one is multiplied.
+        let kn = kb + 16u;
+        if (full && kn < kend) {{
+            for (var j = 0u; j < 2u; j = j + 1u) {{ let e4 = li + 256u * j; {a_fetch} {b_fetch} }}
+        }}
 {slab_start}        for (var kk = 0u; kk < 16u; kk = kk + 1u) {{
-            let kr = kk * 128u;
+            let kr = kk * 33u;
 {inner}        }}
 {slab_end}        workgroupBarrier();
     }}

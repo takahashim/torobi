@@ -1680,10 +1680,44 @@ op ごとの比較では、順伝播・逆伝播とも全段で PyTorch より f
 0.56〜0.70 倍。residual の順伝播は 2.02 → 0.67 倍)。速さは変わらない(10 step: 23.5 / 9.33 /
 11.6 s。前は 23.4 / 9.29 / 11.57 s)。
 
-### 残っていること(2026-12-09)
+### 2026-12-09 f32 の GEMM: LDS を vec4 で、bank を外して
 
-- **速さ。** 学習 1 step は 780M で約 2.4 s(f32)、Mac の MLX は 1.4 s。行列コアの GEMM は
-  780M の f16 の上限の 15 % ほどで、残りは slab の load(Phase 5)。elementwise は帯域で
-  律速していて、減らすには Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。
+step の 78 % が f32 の tiled GEMM で、学習の形で 1.2〜1.3 TFLOPS(780M の f32 の上限の 15 % ほど)。
+thread は C の連続した 8 列を持っていたので、B の slab を読む隣の thread が 8 語ずつ離れ、LDS の読みが
+毎回 8-way の bank conflict になっていた。読みもすべて scalar(1 k に 16 回)。
+
+- thread の 8 行・8 列を、64 離れた 4 つずつの 2 組にした。slab を `array<vec4<f32>>` に置き、1 k の
+  読みは vec4 が 4 回で、wave の thread は連続した vec4 を読む。
+- 次の slab の global の読みを register に先に出し、今の slab の積と重ねた。
+- slab の 1 行を 33 vec4 にした(転置しながら置く layout で、書き込みが bank に散る)。
+
+各要素の k の足す順(16 ごとの部分和を足す二段)は変えていないので、結果はビット単位で同じ:
+Qwen 8 × 128、Qwen 4 × 96(実 batch)、ModernBERT の 10 step の勾配と損失の列が前と一致する。
+
+GEMM bench(`gemm_throughput_at_training_shapes`、`TOROBI_WGPU_GEMM=nocoop`):
+
+| 形(M × K × N) | 前 | 後 |
+| --- | --- | --- |
+| 2048 × 896 × 4864 | 1.26〜1.31 TFLOPS | 2.07〜2.31 |
+| 2048 × 4864 × 896 | 1.13〜1.27 | 1.71〜2.21 |
+| 1024 × 896 × 151936(lm_head) | 1.19〜1.27 | 1.92〜2.31 |
+| 512 × 896 × 896 | 0.37〜0.40 | 0.59〜0.70 |
+
+10 step(rows 8 × seq 128、AdamW、同じ GPU 状態で前後): Qwen 0.5B f32 LoRA 23.87 → 16.06〜16.42 s、
+Qwen 4 × 96(実 batch)9.58 → 6.43〜6.65 s、ModernBERT 9.11 → 6.7〜7.2 s。bf16 の行列コアの kernel は別で、
+変わらない。
+
+試して戻したもの: slab を 32 k に(barrier が半分)は 15 % 遅くなった。register(先読み 4 本)と
+LDS(32 KB)が増えて、同時に載る wave が減ったと見ている。
+
+GEMM の後の内訳(gpu trace、Qwen f32 LoRA): matmul 約 65 %、elementwise 15 %。elementwise は 1 回ごとに
+帯域(80 GB/s 前後)で律速していて、減らすには Prim 列の融合が要る。ModernBERT では elementwise が
+4 割を超え、こちらの方が大きい。
+
+### 残っていること(2026-12-09、GEMM の後)
+
+- **速さ。** 学習 1 step は 780M で約 1.6 s(f32、2026-12-09 の GEMM の後)、Mac の MLX は 1.4 s。
+  f32 の GEMM は 1.9〜2.3 TFLOPS で上限の 3 割ほど。elementwise は帯域で律速していて、減らすには
+  Prim 列の融合が要る(Phase 5 の「やらなかったもの」)。行列コアの GEMM(bf16)は手を付けていない。
 - **NVIDIA の Vulkan** は一度も測っていない。
 - rpeft-torobi の Linux 向け patch と、rpeft に `:vulkan` を足す提案(`notes/`)は出していない。
