@@ -78,6 +78,9 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::SiluMul => silu_mul(gpu, "silu_mul(a, b, oz)", &[x(0)?, x(1)?])?,
         Prim::SiluMulGradX => silu_mul(gpu, "silu_mul_dx(a, b, c, oz)", &[x(0)?, x(1)?, x(2)?])?,
         Prim::SiluMulGradY => silu_mul(gpu, "silu_mul_dy(a, b, oz)", &[x(0)?, x(1)?])?,
+        Prim::GeluMul => silu_mul(gpu, "gelu_mul(a, b, oz)", &[x(0)?, x(1)?])?,
+        Prim::GeluMulGradX => silu_mul(gpu, &gelu_mul_dx(), &[x(0)?, x(1)?, x(2)?])?,
+        Prim::GeluMulGradY => silu_mul(gpu, "gelu_mul_dy(a, b, oz)", &[x(0)?, x(1)?])?,
         // The exact form, through erf (docs/plan.md 9.2).
         Prim::Gelu => float_fn(gpu, x(0)?, "gelu_f32(a)")?,
         Prim::GeluTanh => {
@@ -641,8 +644,21 @@ fn same_dtype(gpu: &Arc<Gpu>, x: &Val, exprs: &[&str; 3]) -> Result<Val> {
 }
 
 /// A function of a real number: an integer input comes out f32.
-/// The fused SwiGLU prims (`Prim::SiluMul` and its gradients), f32 in and
-/// out. `oz` is a zero the compiler cannot see through (`kept_f32`): the
+/// `gelu_mul_dx` with Gelu's rule's two constants as autodiff.rs makes
+/// them, in f32 (`std::f32::consts::SQRT_2`, `1 / sqrt(2π)` computed in f32),
+/// written as their bits so the kernel multiplies and divides by those.
+fn gelu_mul_dx() -> String {
+    let root2 = std::f32::consts::SQRT_2;
+    let density = 1.0 / (2.0 * std::f32::consts::PI).sqrt();
+    format!(
+        "gelu_mul_dx(a, b, c, bitcast<f32>({}u), bitcast<f32>({}u), oz)",
+        root2.to_bits(),
+        density.to_bits()
+    )
+}
+
+/// The fused gated units (`Prim::SiluMul`, `Prim::GeluMul` and their
+/// gradients), f32 in and out. `oz` is a zero the compiler cannot see through (`kept_f32`): the
 /// element count's top bit.
 fn silu_mul(gpu: &Arc<Gpu>, call: &str, ins: &[&Val]) -> Result<Val> {
     ensure!(

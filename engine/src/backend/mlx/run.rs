@@ -228,8 +228,13 @@ pub(super) fn apply(prim: &Prim, ins: &[&Array]) -> Result<Array> {
         }
 
         // MLX fuses what it computes lazily, and the plan makes these only
-        // for a backend that asks (`Backend::FUSES_SILU_MUL`).
-        Prim::SiluMul | Prim::SiluMulGradX | Prim::SiluMulGradY => {
+        // for a backend that asks (`Backend::FUSES_GATED`).
+        Prim::SiluMul
+        | Prim::SiluMulGradX
+        | Prim::SiluMulGradY
+        | Prim::GeluMul
+        | Prim::GeluMulGradX
+        | Prim::GeluMulGradY => {
             anyhow::bail!("{prim:?} is the wgpu backend's; MLX is given the ops it stands for")
         }
 

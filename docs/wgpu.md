@@ -1790,6 +1790,20 @@ RADV と lavapipe)。書き換えは名前付き・2 か所から読まれる・
 勾配と 10 step の損失の列はビット一致。ピークが下がるのは、x と y だけを残し、sigmoid と内側の積を
 持たなくなるから。
 
+### 2026-12-09 GeGLU も同じく
+
+ModernBERT の MLP は GeGLU(`gelu(gate) * up`、gate と up は 1 つの linear を split した strided view)で、
+その中間層(8 × 128 × 2048)の elementwise が step の 16.6 %。GELU の規則は erf と exp を通る長い列
+(`x / √2`、`erf + 1`、`× 0.5`、`x²`、`× −0.5`、`exp`、`× 1/√(2π)`、`x ×`、`+`、`g ×`)で、prim が多い。
+
+書き換えを `Program::fuse_gated` に一般化し、`mul(gelu(x), y)` を `Op::GeluMul` にした(backend の定数は
+`FUSES_GATED`)。kernel は Gelu の prim と規則を段ごとに同じく丸める(`DivScalar` の `div_f32`、規則の 2 つの
+定数は autodiff.rs が f32 で作る値をビットで渡す)。テストは SwiGLU と同じ形で、±13、±30、±inf、±0 を含めて
+RADV と lavapipe でビット一致。
+
+ModernBERT 10 step(rows 8 × seq 128、交互に 2 回): 融合なし 6.77 / 6.94 s、融合 6.22 / 6.38 s(−8 %)。
+勾配と損失の列はビット一致。ピーク(3.45 GiB)は変わらない。Qwen は前の節の通り(14.74 s、ビット一致)。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
 - **速さ。** 学習 1 step は 780M で約 1.5 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は

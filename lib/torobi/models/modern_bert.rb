@@ -374,6 +374,9 @@ module Torobi
 
         # GeGLU: one projection to twice the width, gelu on the first half,
         # gated by the second, then back down.
+        # GeGLU. The wgpu engine runs `gelu * up` as one pass when it can,
+        # rounding each step as the two ops would (`Op::GeluMul` in
+        # engine/src/op.rs), so the numbers are these ops' to the bit.
         def mlp(x)
           scope "mlp" do
             wide = linear(x, @config.intermediate_size * 2, name: "Wi", bias: false)

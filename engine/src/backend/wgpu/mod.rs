@@ -253,7 +253,7 @@ impl Backend for Wgpu {
     type Value = Val;
 
     const NAME: &'static str = "wgpu";
-    const FUSES_SILU_MUL: bool = true;
+    const FUSES_GATED: bool = true;
 
     fn open() -> Result<Self> {
         Ok(Wgpu(gpu()?))
@@ -1291,6 +1291,46 @@ mod tests {
             ("forward", b.run(&Prim::SiluMul, &[&x, &y]).unwrap(), z),
             ("by x", b.run(&Prim::SiluMulGradX, &[&x, &y, &g]).unwrap(), dx),
             ("by y", b.run(&Prim::SiluMulGradY, &[&x, &g]).unwrap(), dy),
+        ];
+        for (what, got, want) in fused {
+            for (i, (p, q)) in read(&got).iter().zip(read(&want)).enumerate() {
+                assert!(
+                    p.to_bits() == q.to_bits() || (p.is_nan() && q.is_nan()),
+                    "{what}: element {i}: {p:e} where the prims give {q:e}"
+                );
+            }
+        }
+    }
+
+    /// GeGLU's `gelu(x) · y` (`Prim::GeluMul` and its gradients) the same
+    /// way, against Gelu's prim and its rule in autodiff.rs: Φ through erf,
+    /// φ through exp, each a prim of its own.
+    #[test]
+    fn the_fused_geglu_rounds_as_its_prims() {
+        let b = backend();
+        let mut rng = Lcg(20_261_210);
+        let n = 4099;
+        let mut x = rng.f32s(n, 9.0);
+        let specials = [0.0, -0.0, 5.5, -5.5, 13.0, -13.0, 30.0, -30.0, 1e-30, -1e-30, f32::INFINITY, f32::NEG_INFINITY];
+        x[..specials.len()].copy_from_slice(&specials);
+        let (x, y, g) = (f32s(&x, &[n as i32]), f32s(&rng.f32s(n, 3.0), &[n as i32]), f32s(&rng.f32s(n, 1.0), &[n as i32]));
+        let u = |p: Prim, v: &Val| b.run(&p, &[v]).unwrap();
+        let bin = |p: Prim, l: &Val, r: &Val| b.run(&p, &[l, r]).unwrap();
+        let gl = u(Prim::Gelu, &x);
+        let z = bin(Prim::Mul, &gl, &y);
+        let dg = bin(Prim::Mul, &g, &y);
+        let dy = bin(Prim::Mul, &g, &gl);
+        let inner = u(Prim::DivScalar(std::f32::consts::SQRT_2), &x);
+        let cdf = u(Prim::MulScalar(0.5), &u(Prim::AddScalar(1.0), &u(Prim::Erf, &inner)));
+        let density = u(
+            Prim::MulScalar(1.0 / (2.0 * std::f32::consts::PI).sqrt()),
+            &u(Prim::Exp, &u(Prim::MulScalar(-0.5), &u(Prim::Square, &x))),
+        );
+        let dx = bin(Prim::Mul, &dg, &bin(Prim::Add, &cdf, &bin(Prim::Mul, &x, &density)));
+        let fused = [
+            ("forward", b.run(&Prim::GeluMul, &[&x, &y]).unwrap(), z),
+            ("by x", b.run(&Prim::GeluMulGradX, &[&x, &y, &g]).unwrap(), dx),
+            ("by y", b.run(&Prim::GeluMulGradY, &[&x, &g]).unwrap(), dy),
         ];
         for (what, got, want) in fused {
             for (i, (p, q)) in read(&got).iter().zip(read(&want)).enumerate() {

@@ -205,12 +205,12 @@ impl Plan {
         budget: usize,
     ) -> Result<(Self, Vec<B::Value>)> {
         let mut plan = Self::resolve(graph_json)?;
-        if B::FUSES_SILU_MUL && fusing() {
+        if B::FUSES_GATED && fusing() {
             for model in &mut plan.models {
-                model.program.fuse_silu_mul();
+                model.program.fuse_gated();
             }
             if let Some(objective) = &mut plan.objective {
-                objective.fuse_silu_mul();
+                objective.fuse_gated();
             }
         }
         let mut source = Source::read(b, weights)?;

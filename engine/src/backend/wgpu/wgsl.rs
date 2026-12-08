@@ -379,6 +379,27 @@ fn silu_mul_dx(x: f32, y: f32, g: f32, oz: u32) -> f32 {
     let d2 = kept_f32(ds * q, oz);
     return d1 + d2;
 }
+// GeGLU's gelu(x) y the same way: Mul's rules, and Gelu's
+// g (Φ + x φ) with Φ = (erf(x / √2) + 1) 0.5 and φ = exp(x² · -0.5) / √(2π),
+// each step as its prim (`DivScalar` is div_f32, `Square` x x). `root2` and
+// `density` are the f32 constants autodiff.rs uses. `Op::GeluMul`.
+fn gelu_mul(x: f32, y: f32, oz: u32) -> f32 {
+    return kept_f32(gelu_f32(x), oz) * y;
+}
+fn gelu_mul_dy(x: f32, g: f32, oz: u32) -> f32 {
+    return g * kept_f32(gelu_f32(x), oz);
+}
+fn gelu_mul_dx(x: f32, y: f32, g: f32, root2: f32, density: f32, oz: u32) -> f32 {
+    let dg = kept_f32(g * y, oz);
+    let inner = kept_f32(div_f32(x, root2), oz);
+    let cdf = kept_f32(kept_f32(erf_f32(inner) + 1.0, oz) * 0.5, oz);
+    let sq = kept_f32(x * x, oz);
+    let e = kept_f32(exp_f32(kept_f32(sq * -0.5, oz)), oz);
+    let d = kept_f32(e * density, oz);
+    let xd = kept_f32(x * d, oz);
+    let sum = kept_f32(cdf + xd, oz);
+    return dg * sum;
+}
 "#;
 
 /// The bindings, the prelude and the loads every kernel starts with:

@@ -329,6 +329,7 @@ fn apply<B: Backend>(
         Op::Relu => all(Prim::Relu)?,
         Op::Sigmoid => all(Prim::Sigmoid)?,
         Op::SiluMul => all(Prim::SiluMul)?,
+        Op::GeluMul => all(Prim::GeluMul)?,
         Op::Tanh => all(Prim::Tanh)?,
         Op::Gelu => all(Prim::Gelu)?,
         Op::GeluTanh => all(Prim::GeluTanh)?,

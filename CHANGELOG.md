@@ -17,8 +17,9 @@ What changed, for somebody deciding whether to upgrade.
   `Models::Llama` writes it) runs as one pass forward and two back,
   rounded as the three ops would round, so the numbers are the same bit
   for bit: 8 % off a Qwen2.5-0.5B f32 LoRA step (now about 1.5 s), and
-  0.9 GiB off its peak. `TOROBI_FUSE=0` turns it off. The graph and its
-  vocabulary are unchanged.
+  0.9 GiB off its peak. GeGLU (`gelu(x) * y`, `Models::ModernBert`) the
+  same way: 8 % off a ModernBERT step. `TOROBI_FUSE=0` turns both off.
+  The graph and its vocabulary are unchanged.
 
 ## 0.2.0 - 2026-12-07
 

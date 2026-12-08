@@ -93,10 +93,12 @@ pub enum Op {
 
     /// `x · sigmoid(x) · y`, the gated half of SwiGLU, in one pass. Not in
     /// the vocabulary: a graph says the three ops it is
-    /// (`Models::Llama#mlp`), and [`Program::fuse_silu_mul`] makes this of
-    /// them for a backend that asks (`Backend::FUSES_SILU_MUL`), rounding
-    /// as the three would, so nothing a graph means is changed.
+    /// (`Models::Llama#mlp`), and [`Program::fuse_gated`] makes this of
+    /// them for a backend that asks (`Backend::FUSES_GATED`), rounding as
+    /// the three would, so nothing a graph means is changed.
     SiluMul,
+    /// `gelu(x) · y`, GeGLU's (`Models::ModernBert#mlp`), the same way.
+    GeluMul,
 }
 
 impl Op {
@@ -115,6 +117,7 @@ impl Op {
             | Op::Take
             | Op::CrossEntropy
             | Op::SiluMul
+            | Op::GeluMul
             | Op::RmsNorm { .. } => (2, 2),
             Op::LayerNorm { .. } => (2, 3),
             Op::Sdpa { .. } | Op::QuantizedMatmul(_) => (3, 4),
@@ -371,18 +374,19 @@ impl Program {
         })
     }
 
-    /// Every `mul(mul(x, sigmoid(x)), y)` (either operand order, at
-    /// either product) made one [`Op::SiluMul`] node of `x` and `y`, where
-    /// the sigmoid and the inner product are read by nothing else, are not
-    /// named (a tap could ask for them) and all of it is f32: what the
-    /// fused kernels round as the three ops would. The two inner nodes go,
-    /// and the references past them move down. Returns how many.
+    /// The gated units made one node each: every `mul(mul(x, sigmoid(x)),
+    /// y)` an [`Op::SiluMul`] of `x` and `y`, every `mul(gelu(x), y)` an
+    /// [`Op::GeluMul`] (either operand order, at each product), where what
+    /// goes inside is read by nothing else, is not named (a tap could ask
+    /// for it) and all of it is f32: what the fused kernels round as the
+    /// ops they replace would. The inner nodes go, and the references past
+    /// them move down. Returns how many.
     ///
-    /// SwiGLU's middle is the widest tensor of a decoder layer (4864 wide
-    /// in Qwen2.5-0.5B), and as three ops forward and eight back it was
+    /// A gated unit's middle is the widest tensor of its layer (4864 wide
+    /// in Qwen2.5-0.5B), and SwiGLU as three ops forward and eight back was
     /// 11 % of an f32 LoRA step on the wgpu backend, all of it memory
     /// traffic (docs/wgpu.md, 2026-12-09).
-    pub fn fuse_silu_mul(&mut self) -> usize {
+    pub fn fuse_gated(&mut self) -> usize {
         let n = self.nodes.len();
         let mut readers = vec![0usize; n];
         for node in &self.nodes {
@@ -412,27 +416,39 @@ impl Program {
                 continue;
             }
             let outer = self.nodes[k].inputs.clone();
+            let nodes = &self.nodes;
+            let inputs = &self.inputs;
+            // `[ia]` is the gate, `[iy]` what it gates.
             let found = [(0usize, 1usize), (1, 0)].into_iter().find_map(|(ia, iy)| {
                 let Ref::Node(a) = outer[ia] else { return None };
-                if gone[a] || !matches!(self.nodes[a].op, Op::Mul) || !inner(&self.nodes, a) {
+                if gone[a] || !inner(nodes, a) || !f32_ref(nodes, inputs, &outer[iy]) {
                     return None;
                 }
-                let pair = &self.nodes[a].inputs;
-                [(0usize, 1usize), (1, 0)].into_iter().find_map(|(is, ix)| {
-                    let Ref::Node(sg) = pair[is] else { return None };
-                    let ok = !gone[sg]
-                        && matches!(self.nodes[sg].op, Op::Sigmoid)
-                        && inner(&self.nodes, sg)
-                        && self.nodes[sg].inputs[0] == pair[ix]
-                        && f32_ref(&self.nodes, &self.inputs, &pair[ix])
-                        && f32_ref(&self.nodes, &self.inputs, &outer[iy]);
-                    ok.then_some((a, sg, pair[ix], outer[iy]))
-                })
+                match nodes[a].op {
+                    Op::Gelu => {
+                        let x = nodes[a].inputs[0];
+                        f32_ref(nodes, inputs, &x).then_some((Op::GeluMul, vec![a], x, outer[iy]))
+                    }
+                    Op::Mul => {
+                        let pair = &nodes[a].inputs;
+                        [(0usize, 1usize), (1, 0)].into_iter().find_map(|(is, ix)| {
+                            let Ref::Node(sg) = pair[is] else { return None };
+                            let ok = !gone[sg]
+                                && matches!(nodes[sg].op, Op::Sigmoid)
+                                && inner(nodes, sg)
+                                && nodes[sg].inputs[0] == pair[ix]
+                                && f32_ref(nodes, inputs, &pair[ix]);
+                            ok.then_some((Op::SiluMul, vec![a, sg], pair[ix], outer[iy]))
+                        })
+                    }
+                    _ => None,
+                }
             });
-            if let Some((a, sg, x, y)) = found {
-                gone[a] = true;
-                gone[sg] = true;
-                self.nodes[k].op = Op::SiluMul;
+            if let Some((op, inside, x, y)) = found {
+                for j in inside {
+                    gone[j] = true;
+                }
+                self.nodes[k].op = op;
                 self.nodes[k].inputs = vec![x, y];
                 fused += 1;
             }
@@ -681,7 +697,7 @@ mod tests {
     #[test]
     fn swiglu_s_three_ops_are_made_one_and_the_references_move_down() {
         let mut program = swiglu("f32", None, false);
-        assert_eq!(program.fuse_silu_mul(), 1);
+        assert_eq!(program.fuse_gated(), 1);
         assert_eq!(program.nodes.len(), 4);
         assert!(matches!(program.nodes[2].op, Op::SiluMul));
         assert_eq!(program.nodes[2].inputs, vec![Ref::Node(0), Ref::Node(1)]);
@@ -699,9 +715,29 @@ mod tests {
             ("read twice", swiglu("f32", None, true)),
             ("bf16", swiglu("bf16", None, false)),
         ] {
-            assert_eq!(program.fuse_silu_mul(), 0, "{what}");
+            assert_eq!(program.fuse_gated(), 0, "{what}");
             assert_eq!(program.nodes.len(), 6, "{what}");
         }
+    }
+
+    /// GeGLU's `gelu(x) · y`, as `Models::ModernBert#mlp` writes it, gate
+    /// on the right this time.
+    #[test]
+    fn geglu_s_two_ops_are_made_one() {
+        let mut nodes = vec![
+            typed(0, "mul_scalar", &["input:0"], "f32", None),
+            typed(1, "gelu", &["node:0"], "f32", None),
+            typed(2, "mul_scalar", &["input:0"], "f32", None),
+            typed(3, "mul", &["node:2", "node:1"], "f32", None),
+        ];
+        nodes[0].attributes.insert("value".into(), json!(2.0));
+        nodes[2].attributes.insert("value".into(), json!(3.0));
+        let mut program = Program::resolve(graph(nodes, &[("y", "node:3")]), 0, "m").unwrap();
+        assert_eq!(program.fuse_gated(), 1);
+        assert_eq!(program.nodes.len(), 3);
+        assert!(matches!(program.nodes[2].op, Op::GeluMul));
+        assert_eq!(program.nodes[2].inputs, vec![Ref::Node(0), Ref::Node(1)]);
+        assert_eq!(program.outputs[0].1, Ref::Node(2));
     }
 
     // Each of these used to surface from inside value_and_grad, as an MLX

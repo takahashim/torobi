@@ -362,13 +362,19 @@ pub enum Prim {
     CrossEntropyBackward,
     /// `[x, y]`: `x · sigmoid(x) · y` in one pass, rounded as the three
     /// prims would round it (`op::Op::SiluMul`). f32 only, and only on a
-    /// backend that says `FUSES_SILU_MUL`.
+    /// backend that says `FUSES_GATED`.
     SiluMul,
     /// `[x, y, g]`: the gradient of `SiluMul` by `x`, `g y s + g y x s (1 − s)`
     /// rounded step by step as the rules of the three prims compute it.
     SiluMulGradX,
     /// `[x, g]`: the gradient of `SiluMul` by `y`, `g · x · sigmoid(x)`.
     SiluMulGradY,
+    /// `[x, y]`: `gelu(x) · y`, GeGLU's middle, the same way (`op::Op::GeluMul`).
+    GeluMul,
+    /// `[x, y, g]`: its gradient by `x`, `g y (Φ(x) + x φ(x))` as Gelu's rule rounds it.
+    GeluMulGradX,
+    /// `[x, g]`: its gradient by `y`, `g · gelu(x)`.
+    GeluMulGradY,
 
     // --- randomness: the key is a value like any other ---
     /// `[key]`: one half of a key split in two, `0` or `1`.
@@ -418,9 +424,10 @@ pub trait Backend: Clone + Send + Sync + 'static {
     const NAME: &'static str;
 
     /// Whether the plan should make `Prim::SiluMul` of SwiGLU's three ops
-    /// (`op::Program::fuse_silu_mul`): a backend that runs each prim as its
-    /// own pass over memory gains, one that fuses for itself need not.
-    const FUSES_SILU_MUL: bool = false;
+    /// and `Prim::GeluMul` of GeGLU's two (`op::Program::fuse_gated`): a
+    /// backend that runs each prim as its own pass over memory gains, one
+    /// that fuses for itself need not.
+    const FUSES_GATED: bool = false;
 
     /// The process's backend, made or found.
     fn open() -> Result<Self>;
