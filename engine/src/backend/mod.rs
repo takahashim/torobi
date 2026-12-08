@@ -425,8 +425,9 @@ pub trait Backend: Clone + Send + Sync + 'static {
 
     /// Whether the plan should make `Prim::SiluMul` of SwiGLU's three ops
     /// and `Prim::GeluMul` of GeGLU's two (`op::Program::fuse_gated`): a
-    /// backend that runs each prim as its own pass over memory gains, one
-    /// that fuses for itself need not.
+    /// backend that runs each prim as its own pass over memory gains. MLX
+    /// does too (the engine does not `compile`), but has no kernels for
+    /// them yet.
     const FUSES_GATED: bool = false;
 
     /// The process's backend, made or found.

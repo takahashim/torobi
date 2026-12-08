@@ -1774,7 +1774,9 @@ SwiGLU だった: 順に sigmoid・積・積の 3 pass、逆に積と sigmoid �
   各段を、3 つの prim と autodiff の規則(Mul の、Sigmoid の `g (s (−(s − 1)))`)が丸める通りに
   f32 で丸める。中間値は `kept_f32`(見えない 0 との xor)を通す: 無いと積と和が fma に縮約され、
   テストが 1 ulp の差で落ちる(確かめた)。sigmoid は `Prim::Sigmoid` と同じ関数(`sigmoid_f32`)。
-- MLX は対象外(遅延評価で自分で融合する)。`TOROBI_FUSE=0` で切れる。
+- MLX は対象外。MLX も遅延評価だけでは融合しない(融合は `compile` を通した時で、engine は使っていない:
+  `mlxc/nn.rs`)ので同じ伸びしろはあるが、融合した kernel を `compile` か Metal の custom kernel で書く必要が
+  あり、Metal で速さと一致を測れる機械で行う。`TOROBI_FUSE=0` で切れる。
 
 テスト: 融合した 3 つの prim が、分解した prim の列と全要素でビット一致(±88、±104、±inf、±0 を含む、
 RADV と lavapipe)。書き換えは名前付き・2 か所から読まれる・bf16 を残す。

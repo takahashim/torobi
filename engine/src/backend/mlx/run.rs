@@ -227,8 +227,10 @@ pub(super) fn apply(prim: &Prim, ins: &[&Array]) -> Result<Array> {
             )?
         }
 
-        // MLX fuses what it computes lazily, and the plan makes these only
-        // for a backend that asks (`Backend::FUSES_GATED`).
+        // The plan makes these only for a backend that asks
+        // (`Backend::FUSES_GATED`), and MLX does not yet: fused, they would
+        // be a `compile`d closure or a Metal kernel of their own, neither
+        // of which the engine has, and the gain is unmeasured on Metal.
         Prim::SiluMul
         | Prim::SiluMulGradX
         | Prim::SiluMulGradY
