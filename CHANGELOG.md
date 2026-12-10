@@ -4,6 +4,9 @@ What changed, for somebody deciding whether to upgrade.
 
 ## Unreleased
 
+- The MLX backend is built against mlx-c v0.8.0 over MLX 0.32.4 (from
+  mlx-c `c74db530` over 0.32.2). Nothing the engine calls changed; the
+  whole suite passes unchanged.
 - The wgpu backend's f32 GEMM is about 1.6 times as fast (1.2-1.3 to
   1.9-2.3 TFLOPS on a Radeon 780M at the training shapes), with the same
   results bit for bit: a Qwen2.5-0.5B f32 LoRA step goes from about 2.4 s

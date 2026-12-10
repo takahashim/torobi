@@ -1,19 +1,19 @@
 {
   "repo": "takahashim/mlx-prebuilt",
-  "release": "v0.6.0.2",
-  "mlx": "0.32.2",
-  "mlx_c": "c74db5307cc8ce122f48d97ef951b30578674e7f",
+  "release": "v0.8.0.0",
+  "mlx": "0.32.4",
+  "mlx_c": "a26f2d584a14ec619ae8db9a09be03becd47598a",
   "requires": {
-    "mlx": "0.32.2",
-    "mlx-c": "c74db5307cc8"
+    "mlx": "0.32.4",
+    "mlx-c": "a26f2d584a14"
   },
   "platforms": {
     "macos-arm64": {
-      "asset": "mlx-v0.32.2-mlxc-c74db5307cc8ce122f48d97ef951b30578674e7f-macos-arm64.tar.gz",
-      "digest": "290331d6dc848cbbf18453a5e3bbc095ec234c9dc528339d3dd4bfc7731dca97",
+      "asset": "mlx-v0.32.4-mlxc-a26f2d584a14ec619ae8db9a09be03becd47598a-macos-arm64.tar.gz",
+      "digest": "231eb6657eb96d1d86fd24588665dd6bd2532ba727b9af877dac5aaab422475c",
       "metallib": {
-        "asset": "mlx-v0.32.2-mlxc-c74db5307cc8ce122f48d97ef951b30578674e7f-macos-arm64.metallib.tar.gz",
-        "digest": "20d3b7e10c90a5ce73fe53a8a1b780c11cc67fa04468a8d5d06c5dd4a0f5cf3b"
+        "asset": "mlx-v0.32.4-mlxc-a26f2d584a14ec619ae8db9a09be03becd47598a-macos-arm64.metallib.tar.gz",
+        "digest": "c5070a037c2bb195ea21a33de2de758bd8499cdb99d7f0525f63a8f579f68edb"
       }
     }
   }
