@@ -90,6 +90,15 @@ pub enum Op {
     RmsNorm { eps: f32 },
     Sdpa { scale: Option<f32>, causal: bool },
     CrossEntropy,
+
+    /// `x · sigmoid(x) · y`, the gated half of SwiGLU, in one pass. Not in
+    /// the vocabulary: a graph says the three ops it is
+    /// (`Models::Llama#mlp`), and [`Program::fuse_gated`] makes this of
+    /// them for a backend that asks (`Backend::FUSES_GATED`), rounding as
+    /// the three would, so nothing a graph means is changed.
+    SiluMul,
+    /// `gelu(x) · y`, GeGLU's (`Models::ModernBert#mlp`), the same way.
+    GeluMul,
 }
 
 impl Op {
@@ -107,6 +116,8 @@ impl Op {
             | Op::Matmul
             | Op::Take
             | Op::CrossEntropy
+            | Op::SiluMul
+            | Op::GeluMul
             | Op::RmsNorm { .. } => (2, 2),
             Op::LayerNorm { .. } => (2, 3),
             Op::Sdpa { .. } | Op::QuantizedMatmul(_) => (3, 4),
@@ -363,6 +374,115 @@ impl Program {
         })
     }
 
+    /// The gated units made one node each: every `mul(mul(x, sigmoid(x)),
+    /// y)` an [`Op::SiluMul`] of `x` and `y`, every `mul(gelu(x), y)` an
+    /// [`Op::GeluMul`] (either operand order, at each product), where what
+    /// goes inside is read by nothing else, is not named (a tap could ask
+    /// for it) and all of it is f32: what the fused kernels round as the
+    /// ops they replace would. The inner nodes go, and the references past
+    /// them move down. Returns how many.
+    ///
+    /// A gated unit's middle is the widest tensor of its layer (4864 wide
+    /// in Qwen2.5-0.5B), and SwiGLU as three ops forward and eight back was
+    /// 11 % of an f32 LoRA step on the wgpu backend, all of it memory
+    /// traffic (docs/wgpu.md, 2026-12-09).
+    pub fn fuse_gated(&mut self) -> usize {
+        let n = self.nodes.len();
+        let mut readers = vec![0usize; n];
+        for node in &self.nodes {
+            for r in &node.inputs {
+                if let Ref::Node(j) = r {
+                    readers[*j] += 1;
+                }
+            }
+        }
+        for (_, r) in &self.outputs {
+            if let Ref::Node(j) = r {
+                readers[*j] += usize::MAX / 2;
+            }
+        }
+        let f32_ref = |nodes: &[Node], inputs: &[InputSpec], r: &Ref| match r {
+            Ref::Node(j) => nodes[*j].dtype == Some(Dtype::Float32),
+            Ref::Input(i) => dtype_named(&inputs[*i].dtype) == Some(Dtype::Float32),
+        };
+        // A node that only its one reader reads, unnamed, declared f32.
+        let inner = |nodes: &[Node], j: usize| {
+            readers[j] == 1 && nodes[j].name.is_none() && nodes[j].dtype == Some(Dtype::Float32)
+        };
+        let mut gone = vec![false; n];
+        let mut fused = 0;
+        for k in 0..n {
+            if !matches!(self.nodes[k].op, Op::Mul) || self.nodes[k].dtype != Some(Dtype::Float32) {
+                continue;
+            }
+            let outer = self.nodes[k].inputs.clone();
+            let nodes = &self.nodes;
+            let inputs = &self.inputs;
+            // `[ia]` is the gate, `[iy]` what it gates.
+            let found = [(0usize, 1usize), (1, 0)].into_iter().find_map(|(ia, iy)| {
+                let Ref::Node(a) = outer[ia] else { return None };
+                if gone[a] || !inner(nodes, a) || !f32_ref(nodes, inputs, &outer[iy]) {
+                    return None;
+                }
+                match nodes[a].op {
+                    Op::Gelu => {
+                        let x = nodes[a].inputs[0];
+                        f32_ref(nodes, inputs, &x).then_some((Op::GeluMul, vec![a], x, outer[iy]))
+                    }
+                    Op::Mul => {
+                        let pair = &nodes[a].inputs;
+                        [(0usize, 1usize), (1, 0)].into_iter().find_map(|(is, ix)| {
+                            let Ref::Node(sg) = pair[is] else { return None };
+                            let ok = !gone[sg]
+                                && matches!(nodes[sg].op, Op::Sigmoid)
+                                && inner(nodes, sg)
+                                && nodes[sg].inputs[0] == pair[ix]
+                                && f32_ref(nodes, inputs, &pair[ix]);
+                            ok.then_some((Op::SiluMul, vec![a, sg], pair[ix], outer[iy]))
+                        })
+                    }
+                    _ => None,
+                }
+            });
+            if let Some((op, inside, x, y)) = found {
+                for j in inside {
+                    gone[j] = true;
+                }
+                self.nodes[k].op = op;
+                self.nodes[k].inputs = vec![x, y];
+                fused += 1;
+            }
+        }
+        if fused == 0 {
+            return 0;
+        }
+        // Where each kept node lands once the gone ones are taken out.
+        let mut moved = vec![usize::MAX; n];
+        let mut next = 0;
+        for j in 0..n {
+            if !gone[j] {
+                moved[j] = next;
+                next += 1;
+            }
+        }
+        let remap = |r: &mut Ref| {
+            if let Ref::Node(j) = r {
+                debug_assert!(!gone[*j], "a fused node is still read");
+                *j = moved[*j];
+            }
+        };
+        let nodes = std::mem::take(&mut self.nodes);
+        for (j, mut node) in nodes.into_iter().enumerate() {
+            if gone[j] {
+                continue;
+            }
+            node.inputs.iter_mut().for_each(remap);
+            self.nodes.push(node);
+        }
+        self.outputs.iter_mut().for_each(|(_, r)| remap(r));
+        fused
+    }
+
     /// Every name a tap could ask for.
     pub fn node_names(&self) -> impl Iterator<Item = &String> {
         self.nodes.iter().filter_map(|n| n.name.as_ref())
@@ -548,6 +668,76 @@ mod tests {
         assert!(matches!(program.nodes[0].op, Op::Square));
         assert!(matches!(program.nodes[1].op, Op::MulScalar(v) if v == 3.0));
         assert_eq!(program.outputs.len(), 1);
+    }
+
+    fn typed(id: usize, op: &str, inputs: &[&str], dtype: &str, name: Option<&str>) -> NodeSpec {
+        let mut spec = node(id, op, inputs, json!({}));
+        spec.dtype = Some(dtype.to_string());
+        spec.name = name.map(str::to_string);
+        spec
+    }
+
+    /// SwiGLU's `x · sigmoid(x) · y`, as `Models::Llama#mlp` writes it,
+    /// with whatever comes after it reading the product.
+    fn swiglu(dtype: &str, tapped: Option<&str>, read_twice: bool) -> Program {
+        let mut nodes = vec![
+            typed(0, "mul_scalar", &["input:0"], dtype, None),
+            typed(1, "sigmoid", &["node:0"], dtype, None),
+            typed(2, "mul", &["node:0", "node:1"], dtype, tapped),
+            typed(3, "mul_scalar", &["input:0"], dtype, None),
+            typed(4, "mul", &["node:2", "node:3"], dtype, None),
+            typed(5, "neg", &["node:4"], dtype, None),
+        ];
+        nodes[0].attributes.insert("value".into(), json!(2.0));
+        nodes[3].attributes.insert("value".into(), json!(3.0));
+        let outputs: &[(&str, &str)] = if read_twice { &[("y", "node:5"), ("a", "node:2")] } else { &[("y", "node:5")] };
+        Program::resolve(graph(nodes, outputs), 0, "m").unwrap()
+    }
+
+    #[test]
+    fn swiglu_s_three_ops_are_made_one_and_the_references_move_down() {
+        let mut program = swiglu("f32", None, false);
+        assert_eq!(program.fuse_gated(), 1);
+        assert_eq!(program.nodes.len(), 4);
+        assert!(matches!(program.nodes[2].op, Op::SiluMul));
+        assert_eq!(program.nodes[2].inputs, vec![Ref::Node(0), Ref::Node(1)]);
+        assert_eq!(program.nodes[3].inputs, vec![Ref::Node(2)]);
+        assert_eq!(program.outputs[0].1, Ref::Node(3));
+    }
+
+    /// What a tap names, what something else reads, and a bf16 graph (whose
+    /// prims round each step to bf16, which the fused kernel does not) stay
+    /// as written.
+    #[test]
+    fn swiglu_is_left_alone_where_its_middle_is_seen_or_not_f32() {
+        for (what, mut program) in [
+            ("named", swiglu("f32", Some("gated"), false)),
+            ("read twice", swiglu("f32", None, true)),
+            ("bf16", swiglu("bf16", None, false)),
+        ] {
+            assert_eq!(program.fuse_gated(), 0, "{what}");
+            assert_eq!(program.nodes.len(), 6, "{what}");
+        }
+    }
+
+    /// GeGLU's `gelu(x) · y`, as `Models::ModernBert#mlp` writes it, gate
+    /// on the right this time.
+    #[test]
+    fn geglu_s_two_ops_are_made_one() {
+        let mut nodes = vec![
+            typed(0, "mul_scalar", &["input:0"], "f32", None),
+            typed(1, "gelu", &["node:0"], "f32", None),
+            typed(2, "mul_scalar", &["input:0"], "f32", None),
+            typed(3, "mul", &["node:2", "node:1"], "f32", None),
+        ];
+        nodes[0].attributes.insert("value".into(), json!(2.0));
+        nodes[2].attributes.insert("value".into(), json!(3.0));
+        let mut program = Program::resolve(graph(nodes, &[("y", "node:3")]), 0, "m").unwrap();
+        assert_eq!(program.fuse_gated(), 1);
+        assert_eq!(program.nodes.len(), 3);
+        assert!(matches!(program.nodes[2].op, Op::GeluMul));
+        assert_eq!(program.nodes[2].inputs, vec![Ref::Node(0), Ref::Node(1)]);
+        assert_eq!(program.outputs[0].1, Ref::Node(2));
     }
 
     // Each of these used to surface from inside value_and_grad, as an MLX

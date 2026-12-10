@@ -74,7 +74,13 @@ pub(super) fn apply(gpu: &Arc<Gpu>, prim: &Prim, ins: &[&Val]) -> Result<Val> {
         Prim::Sin => float_fn(gpu, x(0)?, "sin_f32(a)")?,
         Prim::Erf => float_fn(gpu, x(0)?, "erf_f32(a)")?,
         Prim::Tanh => float_fn(gpu, x(0)?, "tanh_f32(a)")?,
-        Prim::Sigmoid => float_fn(gpu, x(0)?, "1.0 / (1.0 + exp_f32(-a))")?,
+        Prim::Sigmoid => float_fn(gpu, x(0)?, "sigmoid_f32(a)")?,
+        Prim::SiluMul => silu_mul(gpu, "silu_mul(a, b, oz)", &[x(0)?, x(1)?])?,
+        Prim::SiluMulGradX => silu_mul(gpu, "silu_mul_dx(a, b, c, oz)", &[x(0)?, x(1)?, x(2)?])?,
+        Prim::SiluMulGradY => silu_mul(gpu, "silu_mul_dy(a, b, oz)", &[x(0)?, x(1)?])?,
+        Prim::GeluMul => silu_mul(gpu, "gelu_mul(a, b, oz)", &[x(0)?, x(1)?])?,
+        Prim::GeluMulGradX => silu_mul(gpu, &gelu_mul_dx(), &[x(0)?, x(1)?, x(2)?])?,
+        Prim::GeluMulGradY => silu_mul(gpu, "gelu_mul_dy(a, b, oz)", &[x(0)?, x(1)?])?,
         // The exact form, through erf (docs/plan.md 9.2).
         Prim::Gelu => float_fn(gpu, x(0)?, "gelu_f32(a)")?,
         Prim::GeluTanh => {
@@ -638,6 +644,48 @@ fn same_dtype(gpu: &Arc<Gpu>, x: &Val, exprs: &[&str; 3]) -> Result<Val> {
 }
 
 /// A function of a real number: an integer input comes out f32.
+/// `gelu_mul_dx` with Gelu's rule's two constants as autodiff.rs makes
+/// them, in f32 (`std::f32::consts::SQRT_2`, `1 / sqrt(2π)` computed in f32),
+/// written as their bits so the kernel multiplies and divides by those.
+fn gelu_mul_dx() -> String {
+    let root2 = std::f32::consts::SQRT_2;
+    let density = 1.0 / (2.0 * std::f32::consts::PI).sqrt();
+    format!(
+        "gelu_mul_dx(a, b, c, bitcast<f32>({}u), bitcast<f32>({}u), oz)",
+        root2.to_bits(),
+        density.to_bits()
+    )
+}
+
+/// The fused gated units (`Prim::SiluMul`, `Prim::GeluMul` and their
+/// gradients), f32 in and out. `oz` is a zero the compiler cannot see through (`kept_f32`): the
+/// element count's top bit.
+fn silu_mul(gpu: &Arc<Gpu>, call: &str, ins: &[&Val]) -> Result<Val> {
+    ensure!(
+        ins.iter().all(|v| v.dtype == Dtype::Float32),
+        "the fused SwiGLU is f32's, and was given {:?}",
+        ins.iter().map(|v| v.dtype).collect::<Vec<_>>()
+    );
+    let mut shape = ins[0].shape.clone();
+    for v in &ins[1..] {
+        shape = broadcast_shape(&shape, &v.shape)?;
+    }
+    let expr = call.replace("oz", &format!("(mt[{META_N}] >> 31u)"));
+    let inputs: Vec<(&Val, Ct)> = ins.iter().map(|v| (*v, Ct::F32)).collect();
+    ew(
+        gpu,
+        Ew {
+            out: Dtype::Float32,
+            ct: Ct::F32,
+            shape: &shape,
+            inputs: &inputs,
+            body: Body::Expr(&expr),
+            scalar: 0,
+            extra: &[],
+        },
+    )
+}
+
 fn float_fn(gpu: &Arc<Gpu>, x: &Val, expr: &str) -> Result<Val> {
     let out = if Ct::of(x.dtype)? == Ct::F32 {
         x.dtype

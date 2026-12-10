@@ -227,6 +227,19 @@ pub(super) fn apply(prim: &Prim, ins: &[&Array]) -> Result<Array> {
             )?
         }
 
+        // The plan makes these only for a backend that asks
+        // (`Backend::FUSES_GATED`), and MLX does not yet: fused, they would
+        // be a `compile`d closure or a Metal kernel of their own, neither
+        // of which the engine has, and the gain is unmeasured on Metal.
+        Prim::SiluMul
+        | Prim::SiluMulGradX
+        | Prim::SiluMulGradY
+        | Prim::GeluMul
+        | Prim::GeluMulGradX
+        | Prim::GeluMulGradY => {
+            anyhow::bail!("{prim:?} is the wgpu backend's; MLX is given the ops it stands for")
+        }
+
         Prim::PartKey(n) => super::mlxc::random::part(ins[0], *n as i32)?,
         Prim::SplitKey(which) => {
             let (first, second) = super::mlxc::random::split(ins[0], 2)?;

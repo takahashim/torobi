@@ -345,6 +345,61 @@ fn philox(ctr: vec4<u32>, key: vec2<u32>) -> vec4<u32> {
 }
 // A draw's word as a number in [0, 1).
 fn unit(w: u32) -> f32 { return f32(w >> 8u) * 5.9604645e-08; }
+// sigmoid as `Prim::Sigmoid` computes it, shared so the fused SwiGLU
+// below rounds exactly as the prims it stands for.
+fn sigmoid_f32(x: f32) -> f32 {
+    return 1.0 / (1.0 + exp_f32(-x));
+}
+// `v`, through an xor with `oz` (0, but not to the compiler): a value the
+// prims would have stored and read back, which the compiler must not
+// contract into an fma with what comes next or reassociate.
+fn kept_f32(v: f32, oz: u32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(v) ^ oz);
+}
+// SwiGLU's x sigmoid(x) y, and its gradients, rounded at each step as the
+// prims of `mul(mul(x, sigmoid(x)), y)` and their rules round
+// (autodiff.rs: Mul, and Sigmoid's g (s (-(s - 1)))). `Op::SiluMul`.
+fn silu_mul(x: f32, y: f32, oz: u32) -> f32 {
+    let s = kept_f32(sigmoid_f32(x), oz);
+    let a = kept_f32(x * s, oz);
+    return a * y;
+}
+fn silu_mul_dy(x: f32, g: f32, oz: u32) -> f32 {
+    let s = kept_f32(sigmoid_f32(x), oz);
+    let a = kept_f32(x * s, oz);
+    return g * a;
+}
+fn silu_mul_dx(x: f32, y: f32, g: f32, oz: u32) -> f32 {
+    let s = kept_f32(sigmoid_f32(x), oz);
+    let da = kept_f32(g * y, oz);
+    let d1 = kept_f32(da * s, oz);
+    let ds = kept_f32(da * x, oz);
+    let om = kept_f32(-kept_f32(s + -1.0, oz), oz);
+    let q = kept_f32(s * om, oz);
+    let d2 = kept_f32(ds * q, oz);
+    return d1 + d2;
+}
+// GeGLU's gelu(x) y the same way: Mul's rules, and Gelu's
+// g (Φ + x φ) with Φ = (erf(x / √2) + 1) 0.5 and φ = exp(x² · -0.5) / √(2π),
+// each step as its prim (`DivScalar` is div_f32, `Square` x x). `root2` and
+// `density` are the f32 constants autodiff.rs uses. `Op::GeluMul`.
+fn gelu_mul(x: f32, y: f32, oz: u32) -> f32 {
+    return kept_f32(gelu_f32(x), oz) * y;
+}
+fn gelu_mul_dy(x: f32, g: f32, oz: u32) -> f32 {
+    return g * kept_f32(gelu_f32(x), oz);
+}
+fn gelu_mul_dx(x: f32, y: f32, g: f32, root2: f32, density: f32, oz: u32) -> f32 {
+    let dg = kept_f32(g * y, oz);
+    let inner = kept_f32(div_f32(x, root2), oz);
+    let cdf = kept_f32(kept_f32(erf_f32(inner) + 1.0, oz) * 0.5, oz);
+    let sq = kept_f32(x * x, oz);
+    let e = kept_f32(exp_f32(kept_f32(sq * -0.5, oz)), oz);
+    let d = kept_f32(e * density, oz);
+    let xd = kept_f32(x * d, oz);
+    let sum = kept_f32(cdf + xd, oz);
+    return dg * sum;
+}
 "#;
 
 /// The bindings, the prelude and the loads every kernel starts with:
