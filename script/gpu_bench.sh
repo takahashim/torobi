@@ -8,6 +8,8 @@
 #   SKIP_TESTS=1 script/gpu_bench.sh       skip `rake` (a few minutes)
 #   QWEN_DIR=... MODERNBERT_DIR=...        checkpoints already on disk
 #
+# On a fresh Ubuntu VM, script/gpu_setup.sh installs all of the following.
+#
 # Needs: Ruby 3.3+ with bundler, Rust, a Vulkan driver that shows the GPU
 # (`vulkaninfo --summary`). In a container the driver needs
 # NVIDIA_DRIVER_CAPABILITIES to include `graphics`, or Vulkan sees no GPU.
