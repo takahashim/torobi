@@ -11,6 +11,8 @@
 # Needs: Ruby 3.3+ with bundler, Rust, a Vulkan driver that shows the GPU
 # (`vulkaninfo --summary`). In a container the driver needs
 # NVIDIA_DRIVER_CAPABILITIES to include `graphics`, or Vulkan sees no GPU.
+# libclang (apt: libclang-dev clang) is needed to build the extension.
+# A failed preflight stops early; IGNORE_PREFLIGHT=1 goes on anyway.
 # Models come from the Hugging Face Hub (`hf`, installed if missing) unless
 # the two directories are given.
 #
@@ -36,6 +38,29 @@ say "environment"
   vulkaninfo --summary 2>&1 | grep -E "deviceName|deviceType|driverName|driverInfo|apiVersion" || echo "no vulkaninfo"
 } > "$out/env.txt" 2>&1
 cat "$out/env.txt"
+
+say "preflight"
+# Both of these used to be found only after minutes of compiling.
+if ! ldconfig -p 2>/dev/null | grep -q 'libclang' && ! ls /usr/lib/llvm-*/lib/libclang*.so* > /dev/null 2>&1; then
+  echo "no libclang (bindgen needs it): apt-get install -y libclang-dev clang" | tee -a "$out/progress.txt"
+  exit 1
+fi
+if command -v vulkaninfo > /dev/null; then
+  if ! vulkaninfo --summary 2>/dev/null | grep -E "deviceType" | grep -qv "PHYSICAL_DEVICE_TYPE_CPU"; then
+    cat <<MSG | tee -a "$out/progress.txt"
+Vulkan sees no hardware GPU (only a software one). On a container with an NVIDIA GPU:
+  - NVIDIA_DRIVER_CAPABILITIES must include graphics (all, or compute,utility,graphics), set on the pod/template
+  - the driver's Vulkan files must be in the container:
+      ls /usr/share/vulkan/icd.d /etc/vulkan/icd.d      (nvidia_icd.json)
+      ldconfig -p | grep -E 'libGLX_nvidia|libnvidia-glvkspirv'
+  - if libGLX_nvidia.so.0 is there but no nvidia_icd.json, write one:
+      mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}' > /etc/vulkan/icd.d/nvidia_icd.json
+  - if the library is missing, install the driver's GL package at the same version as nvidia-smi
+    (libnvidia-gl-<major>), then check again with vulkaninfo --summary
+MSG
+    [ -n "${IGNORE_PREFLIGHT:-}" ] || exit 2
+  fi
+fi
 
 say "compile"
 bundle install --quiet > "$out/bundle.log" 2>&1
