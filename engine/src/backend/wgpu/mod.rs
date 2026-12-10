@@ -254,6 +254,7 @@ impl Backend for Wgpu {
 
     const NAME: &'static str = "wgpu";
     const FUSES_GATED: bool = true;
+    const CONTIGUOUS_WEIGHT_GRAD: bool = true;
 
     fn open() -> Result<Self> {
         Ok(Wgpu(gpu()?))
@@ -1411,6 +1412,38 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A linear layer's weight gradient, asked for in the weight's own
+    /// layout (`gᵀ @ x`, then the transpose rule's transpose back) is the
+    /// same numbers as the transpose of `xᵀ @ g`, bit for bit, and is a
+    /// contiguous array rather than a transposed view
+    /// (`autodiff::contiguous_weight_grad`).
+    #[test]
+    fn a_weights_gradient_in_its_own_layout_is_the_same_numbers_contiguous() {
+        let b = backend();
+        let normal = |seed: u64, shape: &[i32]| {
+            let key = b.random_key(seed).unwrap();
+            b.run(&Prim::Normal { shape: shape.to_vec(), loc: 0.0, scale: 1.0 }, &[&key]).unwrap()
+        };
+        // rows, in, out: small and odd, thin (a LoRA's rank), and the
+        // training shapes.
+        for (rows, k, n) in [(13, 7, 5), (64, 8, 896), (1024, 896, 896), (1024, 896, 4864), (1024, 4864, 896)] {
+            let x = normal(1, &[rows, k]);
+            let g = normal(2, &[rows, n]);
+            let t = |v: &_| b.unary(Prim::Transpose(vec![1, 0]), v).unwrap();
+            let before = t(&b.binary(Prim::Matmul { ta: true, tb: false }, &x, &g).unwrap());
+            let after = t(&t(&b.binary(Prim::Matmul { ta: true, tb: false }, &g, &x).unwrap()));
+            assert_eq!(after.shape(), &[n, k][..]);
+            assert!(!before.is_contiguous(), "{rows}x{k}x{n}: the old way was a view");
+            assert!(after.is_contiguous(), "{rows}x{k}x{n}: the new way is not a view");
+            let (want, got) = (read(&t(&before)), read(&t(&after)));
+            // Compared as `[k, n]`, the layout the graph sees, to the bit.
+            assert!(
+                want.iter().zip(&got).all(|(w, g)| w.to_bits() == g.to_bits()),
+                "{rows}x{k}x{n}: the gradient differs between the two layouts"
+            );
         }
     }
 

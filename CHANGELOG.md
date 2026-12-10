@@ -2,6 +2,16 @@
 
 What changed, for somebody deciding whether to upgrade.
 
+## Unreleased
+
+- On the wgpu backend a linear layer's weight gradient is made in the
+  weight's own `[out, in]` layout (`gᵀ @ x`) instead of as a transposed
+  view of `xᵀ @ g`, so the clip's norm and AdamW's moments read it
+  contiguous rather than at a quarter of the bandwidth. The numbers are
+  the same bit for bit: a ModernBERT 130M full fine-tune step goes from
+  0.60 s to 0.54 s. A LoRA step is unchanged (its big weights are
+  frozen). `TOROBI_CONTIG_GRAD=0` turns it off; MLX is untouched.
+
 ## 0.2.1 - 2026-12-10
 
 - The MLX backend is built against mlx-c v0.8.0 over MLX 0.32.4 (from
