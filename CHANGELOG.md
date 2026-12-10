@@ -2,7 +2,7 @@
 
 What changed, for somebody deciding whether to upgrade.
 
-## Unreleased
+## 0.2.1 - 2026-12-10
 
 - The MLX backend is built against mlx-c v0.8.0 over MLX 0.32.4 (from
   mlx-c `c74db530` over 0.32.2). Nothing the engine calls changed; the
