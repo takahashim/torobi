@@ -11,7 +11,8 @@
 # Needs: Ruby 3.3+ with bundler, Rust, a Vulkan driver that shows the GPU
 # (`vulkaninfo --summary`). In a container the driver needs
 # NVIDIA_DRIVER_CAPABILITIES to include `graphics`, or Vulkan sees no GPU.
-# libclang (apt: libclang-dev clang) is needed to build the extension.
+# libclang (apt: libclang-dev clang) is needed to build the extension, and
+# on a bare container libxext6 libx11-6 for NVIDIA's Vulkan driver to load.
 # A failed preflight stops early; IGNORE_PREFLIGHT=1 goes on anyway.
 # Models come from the Hugging Face Hub (`hf`, installed if missing) unless
 # the two directories are given.
@@ -53,6 +54,9 @@ Vulkan sees no hardware GPU (only a software one). On a container with an NVIDIA
   - the driver's Vulkan files must be in the container:
       ls /usr/share/vulkan/icd.d /etc/vulkan/icd.d      (nvidia_icd.json)
       ldconfig -p | grep -E 'libGLX_nvidia|libnvidia-glvkspirv'
+  - if the driver library is there but the loader skips it, a dependency is missing:
+      ldd /lib/x86_64-linux-gnu/libGLX_nvidia.so.0 | grep 'not found'
+      (a bare container lacks libXext.so.6: apt-get install -y libxext6 libx11-6)
   - if libGLX_nvidia.so.0 is there but no nvidia_icd.json, write one:
       mkdir -p /etc/vulkan/icd.d && echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3.0"}}' > /etc/vulkan/icd.d/nvidia_icd.json
   - if the library is missing, install the driver's GL package at the same version as nvidia-smi
