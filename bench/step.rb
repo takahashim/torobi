@@ -44,12 +44,15 @@ def build_qwen(dir, rows, seq, dtype, rng)
     models: { m: graph },
     objective: Torobi.objective(m: graph) do |g|
       logits = g.cast(g.from_model(:m, :logits), :f32)
-      g.output :loss, g.mean(g.cross_entropy(logits, g.from_batch(:targets, [nil, seq], dtype: :i32)))
+      g.output :loss,
+               g.mean(g.cross_entropy(logits, g.from_batch(:targets, [nil, seq], dtype: :i32)))
     end
   )
   ids = Array.new(rows) { Array.new(seq) { rng.rand(1000...(config.vocab_size - 1000)) } }
   batch = Torobi::Models::Llama.batch(config, ids, seq:).merge(
-    targets: Torobi::TensorData.from_a([rows, seq], ids.flat_map { |r| r[1..] + [config.pad_token_id] },
+    targets: Torobi::TensorData.from_a([rows, seq], ids.flat_map do |r|
+      r[1..] + [config.pad_token_id]
+    end,
                                        dtype: :i32)
   )
   [run, batch, { pretrained: { m: dir }, fresh: adapter.fresh(run) }]
@@ -63,8 +66,8 @@ def build_modernbert(dir, rows, seq, rng)
   end
   run = Torobi::GraphConfig.new(models: { student: }, objective:)
   ids = Array.new(rows) { Array.new(seq) { rng.rand(1000...(config.vocab_size - 1000)) } }
-  batch = Torobi::Models::ModernBERT.batch(config, ids, seq:)
-                                    .merge(teacher: Torobi::TensorData.from_a([rows, 1], Array.new(rows) { rng.rand }))
+  teacher = Torobi::TensorData.from_a([rows, 1], Array.new(rows) { rng.rand })
+  batch = Torobi::Models::ModernBERT.batch(config, ids, seq:).merge(teacher:)
   [run, batch, { pretrained: { student: File.join(dir, "model.safetensors") },
                  fresh: ["student.head.*", "student.classifier.*"] }]
 end
@@ -89,7 +92,7 @@ Torobi::Session.open(run, **open, optimizer: { kind: :adamw, lr: 1e-5 }) do |s|
     case: kind, rows:, seq:, steps: times.size, version: Torobi::VERSION,
     fuse: ENV.fetch("TOROBI_FUSE", "default"),
     mean_s: mean.round(3), min_s: times.min.round(3), max_s: times.max.round(3),
-    tok_per_s: (rows * seq / mean).round(0), peak_gib: (Torobi::Memory.peak / 1024.0**3).round(2),
+    tok_per_s: (rows * seq / mean).round(0), peak_gib: (Torobi::Memory.peak / (1024.0**3)).round(2),
     loss: s.loss.round(4)
   )
 end
