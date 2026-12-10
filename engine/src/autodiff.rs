@@ -370,6 +370,9 @@ struct Seen<V> {
     shape: Vec<i32>,
     dtype: Dtype,
     value: Option<V>,
+    /// Whether the node is a plain `[1, 0]` transpose of a matrix: what a
+    /// linear layer makes of its `[out, in]` weight.
+    transposed: bool,
 }
 
 impl<V: Value> Seen<V> {
@@ -378,6 +381,7 @@ impl<V: Value> Seen<V> {
             shape: v.shape().to_vec(),
             dtype: v.dtype(),
             value: Some(v),
+            transposed: false,
         }
     }
 
@@ -492,10 +496,15 @@ impl<'a, B: Backend> Flow<'a, B> {
             Ref::Input(_) => Ok(Seen::of(self.pass.read(r)?)),
             Ref::Node(j) => {
                 let (shape, dtype) = self.pass.traced.meta[*j].clone();
+                let transposed = matches!(
+                    &self.pass.program.nodes[*j].op,
+                    Op::Transpose(axes) if shape.len() == 2 && axes[..] == [1, 0]
+                );
                 Ok(Seen {
                     shape,
                     dtype,
                     value: self.values[*j].clone(),
+                    transposed,
                 })
             }
         }
@@ -546,6 +555,7 @@ impl<'a, B: Backend> Flow<'a, B> {
                 shape,
                 dtype,
                 value: y,
+                transposed: false,
             };
             let grads = vjp(self.b, node, &x, &y, &g, mask.as_ref(), &wants).with_context(|| {
                 format!("{}: node {i} ({:?}): backward", self.pass.name, node.op)
@@ -796,7 +806,30 @@ fn vjp<B: Backend>(
             // GEMM per batch entry and a sum over them: the sum would be
             // B copies of the weight's gradient, 0.5 GB each for an
             // embedding, written and then reduced.
-            if x[1].ndim() == 2 && x[0].ndim() > 2 && g.ndim() == x[0].ndim() {
+            if B::CONTIGUOUS_WEIGHT_GRAD && contiguous_weight_grad() && x[1].transposed && g.ndim() == x[0].ndim() {
+                // `x @ Wᵀ` with `W` stored `[out, in]`: the gradient by Wᵀ
+                // is the transpose of the one by `W`, `gᵀ @ x`, and the
+                // transpose rule after this turns it back. Asked for as
+                // `gᵀ @ x` directly, the GEMM writes `W`'s gradient in
+                // `W`'s own layout, and what reads it (the clip's norm, the
+                // optimizer's moments) reads it contiguous rather than as a
+                // transposed view, which a kernel reads at a quarter of the
+                // bandwidth (docs/wgpu.md, 2026-12-10).
+                let (xr, gr);
+                let (rows, outs) = if x[0].ndim() > 2 {
+                    let k = x[0].shape()[x[0].ndim() - 1];
+                    let n = g.shape()[g.ndim() - 1];
+                    xr = u(Prim::Reshape(vec![-1, k]), x[0].value()?)?;
+                    gr = u(Prim::Reshape(vec![-1, n]), g)?;
+                    (&xr, &gr)
+                } else {
+                    (x[0].value()?, g)
+                };
+                put!(1, {
+                    let dw = b.run(&Prim::Matmul { ta: true, tb: false }, &[outs, rows])?;
+                    u(Prim::Transpose(vec![1, 0]), &dw)
+                });
+            } else if x[1].ndim() == 2 && x[0].ndim() > 2 && g.ndim() == x[0].ndim() {
                 let k = x[0].shape()[x[0].ndim() - 1];
                 let n = g.shape()[g.ndim() - 1];
                 let rows = u(Prim::Reshape(vec![-1, k]), x[0].value()?)?;
@@ -948,6 +981,13 @@ fn vjp<B: Backend>(
 }
 
 /// `1 − v`, written as `−(v − 1)` so a half dtype stays itself.
+/// `TOROBI_CONTIG_GRAD=0` makes a weight's gradient the transpose of
+/// `xᵀ @ g` as the graph spells it, for holding a result against.
+fn contiguous_weight_grad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOROBI_CONTIG_GRAD").ok().as_deref() != Some("0"))
+}
+
 fn one_minus<B: Backend>(b: &B, v: &B::Value) -> Result<B::Value> {
     b.unary(Prim::Neg, &b.unary(Prim::AddScalar(-1.0), v)?)
 }

@@ -430,6 +430,13 @@ pub trait Backend: Clone + Send + Sync + 'static {
     /// them yet.
     const FUSES_GATED: bool = false;
 
+    /// Whether a weight's gradient should be made in the weight's own
+    /// layout (`gᵀ @ x`) rather than as the transpose of `xᵀ @ g`, for a
+    /// layer that reads its `[out, in]` weight transposed. A backend whose
+    /// kernels read a transposed view slowly gains; one that reads strides
+    /// as fast as it reads rows (MLX) keeps the arithmetic it had.
+    const CONTIGUOUS_WEIGHT_GRAD: bool = false;
+
     /// The process's backend, made or found.
     fn open() -> Result<Self>;
 

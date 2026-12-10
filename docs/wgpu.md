@@ -1806,6 +1806,27 @@ RADV と lavapipe でビット一致。
 ModernBERT 10 step(rows 8 × seq 128、交互に 2 回): 融合なし 6.77 / 6.94 s、融合 6.22 / 6.38 s(−8 %)。
 勾配と損失の列はビット一致。ピーク(3.45 GiB)は変わらない。Qwen は前の節の通り(14.74 s、ビット一致)。
 
+### 2026-12-10 重みの勾配が転置 view だった
+
+ModernBERT の gpu trace(`TOROBI_WGPU_TRACE=gpu`、`bench/step.rb modernbert`)で elementwise が step の
+約 40 %。kernel の式を出して(AdamW の moment、`a * a`、…)dispatch ごとの帯域を見ると、同じ大きさの
+更新でも **勾配が非連続な kernel は 15〜18 GB/s、連続なものは約 70 GB/s** だった(meta の flags で
+入力 1 が連続でない)。原因は `linear` が `x @ transpose(W)`(W は `[out, in]`)と書くこと: W の勾配は
+`transpose(xᵀ @ g)` で、`[out, in]` の転置 view になる。それを norm の `a * a` と AdamW の 2 つの moment が
+strided に読んでいた。
+
+autodiff の matmul の規則が、入力 1 が `[1, 0]` の transpose ノードなら `gᵀ @ x`(`[out, in]`)を GEMM に
+頼み、その転置 view を返す(次の transpose の規則が転置し戻すので、W の勾配は連続な配列になる)。
+`Backend::CONTIGUOUS_WEIGHT_GRAD` が true の backend だけ(wgpu)。MLX は strided を同じ速さで読むので
+元のまま。`TOROBI_CONTIG_GRAD=0` で外せる。
+
+- 数値は旧方式とビット一致(`a_weights_gradient_in_its_own_layout_is_the_same_numbers_contiguous`:
+  学習の shape と細い shape で、転置して比べる)。
+- gpu trace の合計(ModernBERT、2 step): 1673 → 1208 ms。AdamW の moment 各 120 → 40 ms、`a * a`
+  90 → 30 ms。
+- step(rows 8 × seq 128、GPU が空いている状態、交互に 5 回): 0.602 s → 0.541 s(−10 %)、ばらつき
+  0.002 s 以内、loss は一致。Qwen の LoRA は変わらない(大きい重みは凍結)。
+
 ### 残っていること(2026-12-09、GEMM の後)
 
 - **速さ。** 学習 1 step は 780M で約 1.5 s(f32)、1.2 s(bf16)。Mac の MLX は 1.4 s。f32 の GEMM は
